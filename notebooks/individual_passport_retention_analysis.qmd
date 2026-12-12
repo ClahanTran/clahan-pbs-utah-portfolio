@@ -55,12 +55,14 @@ The data are not included in this repository. Set the `PBS_UTAH_DATA_DIR` enviro
 ```{r}
 #| label: setup
 
+# Load data-wrangling, plotting and column-name cleaning tools.
 library(tidyverse)
 library(janitor)
 
 # Folder that holds the synthetic PBS Utah CSV files (not distributed with this repository).
 data_dir <- Sys.getenv("PBS_UTAH_DATA_DIR")
 
+# Stop before reading data if the external folder has not been configured.
 if (!nzchar(data_dir) || !dir.exists(data_dir)) {
   stop(
     "Set the PBS_UTAH_DATA_DIR environment variable to the folder that contains ",
@@ -77,6 +79,8 @@ Passport viewing activity and giving history are in separate files and need to b
 ```{r}
 #| label: load-data
 
+# Read the genre-level viewing summaries and payment records separately;
+# aggregation below will align their different row structures before joining.
 passport_viewing <- read_csv(
   file.path(data_dir, "passport_viewing.csv"),
   show_col_types = FALSE
@@ -87,6 +91,8 @@ unite_payments <- read_csv(
   show_col_types = FALSE
 )
 
+# Normalize constituent column names for possible later use. This table is
+# loaded for context but does not filter this exploratory retention population.
 constituents <- read_csv(
   file.path(data_dir, "constituents_w_memberships.csv"),
   show_col_types = FALSE
@@ -103,16 +109,19 @@ Only table sizes, column names, and column types are shown. Individual records a
 ```{r}
 #| label: table-structure
 
+# Describe the schema without printing any individual constituent records.
 describe_table <- function(data, name) {
   tibble(table = name, column = names(data), type = map_chr(data, \(x) class(x)[1]))
 }
 
+# Report source-table dimensions before building aggregate donor-year tables.
 tibble(
   table = c("passport_viewing", "unite_payments", "constituents"),
   rows = c(nrow(passport_viewing), nrow(unite_payments), nrow(constituents)),
   columns = c(ncol(passport_viewing), ncol(unite_payments), ncol(constituents))
 )
 
+# Combine column names and their first R class into one structure-only table.
 bind_rows(
   describe_table(passport_viewing, "passport_viewing"),
   describe_table(unite_payments, "unite_payments"),
@@ -126,6 +135,8 @@ bind_rows(
 ```{r}
 #| label: missingness
 
+# For each source column, calculate the fraction of rows with an NA value.
+# These within-table checks do not measure donors with no Passport row at all.
 passport_viewing |>
   summarise(across(everything(), ~ mean(is.na(.)))) |>
   pivot_longer(everything(), names_to = "column", values_to = "pct_missing")
@@ -144,6 +155,8 @@ PBS Utah's fiscal year runs July 1 to June 30, so a `credit_date` in July 2020 t
 ```{r}
 #| label: fy-coverage
 
+# Fiscal years end in June: July-December payments belong to the next
+# calendar-numbered fiscal year; January-June retain their calendar year.
 unite_payments <- unite_payments |>
   mutate(
     fiscal_year = if_else(
@@ -153,6 +166,7 @@ unite_payments <- unite_payments |>
     )
   )
 
+# Check year-by-year source coverage before calculating next-year retention.
 unite_payments |>
   count(fiscal_year) |>
   arrange(fiscal_year)
@@ -171,6 +185,9 @@ The table has one row per `donor_id` and `fiscal_year`, aggregating all payments
 ```{r}
 #| label: donor-year-payments
 
+# Collapse payment rows to one donor-year so frequent payers do not receive
+# extra weight in retention rates. Preserve the original any-payment scope:
+# no new status, amount, organization or placeholder-ID filters are applied.
 donor_year_payments <- unite_payments |>
   group_by(donor_id, fiscal_year) |>
   summarise(
@@ -179,6 +196,7 @@ donor_year_payments <- unite_payments |>
     .groups = "drop"
   )
 
+# Display only aggregate row counts to verify the donor-year construction.
 nrow(donor_year_payments)
 donor_year_payments |> count(fiscal_year) |> arrange(fiscal_year)
 ```
@@ -190,11 +208,17 @@ A donor-year is retained (1) if the same `donor_id` also has a payment record in
 ```{r}
 #| label: retention-outcome
 
+# Retain all observed donor/year keys, including the last observed year,
+# because that last year supplies outcomes for the preceding year's donors.
 donor_year_keys <- donor_year_payments |>
   select(donor_id, fiscal_year)
 
+# The last source year has no observed following year and cannot be scored
+# as either retained or not retained in this exploratory analysis.
 max_fy <- max(donor_year_payments$fiscal_year)
 
+# A donor-year is retained when its ID and following fiscal year occur in
+# the observed keys. Only after this lookup is the unobservable final year removed.
 donor_year_payments <- donor_year_payments |>
   mutate(
     retained_next_year = if_else(
@@ -217,6 +241,9 @@ The table has one row per `constituent_id` and `fiscal_year`, summarizing viewin
 ```{r}
 #| label: passport-donor-year
 
+# Sum titles across genre rows within a donor-year and count distinct genres.
+# Weight completion by titles viewed so a small genre does not count as much
+# as one with many titles. Keep the existing missing-value behavior unchanged.
 passport_donor_year <- passport_viewing |>
   group_by(constituent_id, fiscal_year) |>
   summarise(
@@ -225,8 +252,10 @@ passport_donor_year <- passport_viewing |>
     weighted_mean_percent_watched = weighted.mean(mean_percent_watched, w = titles_viewed),
     .groups = "drop"
   ) |>
+  # Align the viewing ID name with the payment table's join key.
   rename(donor_id = constituent_id)
 
+# Compare the number of distinct donor/year pairs with the aggregate row count.
 nrow(passport_donor_year)
 passport_donor_year |>
   summarise(n_distinct_pairs = n_distinct(paste(donor_id, fiscal_year)), n_rows = n())
@@ -239,12 +268,16 @@ The left join keeps every donor-year from the payment population (all donors who
 ```{r}
 #| label: join-passport
 
+# Save the payment-population row count to detect accidental row expansion.
 n_before_join <- nrow(donor_year_payments)
 
+# A left join retains payment donor-years without a viewing match. The flag
+# records whether total_titles_viewed is observed; absent measures stay NA.
 donor_year <- donor_year_payments |>
   left_join(passport_donor_year, by = c("donor_id", "fiscal_year")) |>
   mutate(passport_recorded = if_else(!is.na(total_titles_viewed), 1L, 0L))
 
+# If both sources are unique by donor/year, this count should be unchanged.
 n_after_join <- nrow(donor_year)
 
 tibble(n_before_join, n_after_join)
@@ -275,6 +308,8 @@ donor_year |>
 donor_year |>
   summarise(share_passport_recorded = mean(passport_recorded))
 
+# Calculate coverage separately within each fiscal year; the denominator is
+# that year's donor-years, not the full panel or the number of unique donors.
 donor_year |>
   count(fiscal_year, passport_recorded) |>
   group_by(fiscal_year) |>
@@ -291,6 +326,8 @@ The two duplicate-key counts are both 0, so the join did not multiply rows (160,
 ```{r}
 #| label: summary-table
 
+# Summarize each fiscal year and Passport-recording group separately.
+# Because retained_next_year is 0/1, its mean is the group's retention rate.
 summary_table <- donor_year |>
   group_by(fiscal_year, passport_recorded) |>
   summarise(
@@ -299,6 +336,7 @@ summary_table <- donor_year |>
     retention_rate = mean(retained_next_year),
     median_total_payment_amount = median(total_payment_amount, na.rm = TRUE),
     mean_total_payment_amount = mean(total_payment_amount, na.rm = TRUE),
+    # Viewing summaries are undefined for the group without a Passport record.
     median_total_titles_viewed = if (passport_recorded[1] == 1) {
       median(total_titles_viewed, na.rm = TRUE)
     } else {
@@ -318,6 +356,8 @@ summary_table <- donor_year |>
   ) |>
   arrange(fiscal_year, passport_recorded)
 
+# Format a display copy while retaining numeric values in summary_table.
+# Use a dash for undefined viewing measures rather than implying zero viewing.
 summary_table_display <- summary_table |>
   mutate(
     passport_recorded = factor(
@@ -357,6 +397,8 @@ Note: a "No Passport record" donor-year means no Passport viewing activity was l
 #| label: fig-retention-by-passport
 #| fig-cap: "Next-year retention rate by fiscal year and Passport engagement status"
 
+# Build one plotted retention rate per year and Passport-recording group.
+# This is a descriptive comparison, with no adjustment for donor differences.
 retention_by_passport <- donor_year |>
   group_by(fiscal_year, passport_recorded) |>
   summarise(retention_rate = mean(retained_next_year), .groups = "drop") |>
@@ -368,6 +410,7 @@ retention_by_passport <- donor_year |>
     )
   )
 
+# Show both series on a common percentage axis to compare trends and gaps.
 ggplot(retention_by_passport, aes(x = fiscal_year, y = retention_rate, color = passport_status)) +
   geom_line() +
   geom_point() +
@@ -389,10 +432,14 @@ Raw `total_titles_viewed` is right-skewed (median 27, mean about 34, maximum 177
 #| label: fig-titles-viewed-boxplot
 #| fig-cap: "Total Passport titles viewed by fiscal year (Passport-recorded donor-years only, log1p scale)"
 
+# Restrict this distribution to observed viewing records. log1p compresses
+# the long upper tail; it changes the plotted scale, not the retention outcome.
 passport_only <- donor_year |>
   filter(passport_recorded == 1) |>
   mutate(log1p_titles_viewed = log1p(total_titles_viewed))
 
+# Compare median, spread and outliers across years; boxes use the transformed
+# values, so their vertical differences are not differences in raw title counts.
 ggplot(passport_only, aes(x = factor(fiscal_year), y = log1p_titles_viewed)) +
   geom_boxplot() +
   labs(
@@ -426,3 +473,5 @@ For later modeling, retain missing Passport data as its own state and validate w
 > I used Posit Assistant as a coding assistant to help structure and troubleshoot this analysis. I ran every code cell myself, checked fiscal-year logic and table joins against the supplied data dictionary, and reviewed the conclusions against the displayed tables and plots before including them.
 
 **Portfolio copy:** Posit Assistant was also used to prepare this portfolio copy: copy-editing, replacing local file paths with an environment variable, replacing raw-record previews with structure-only summaries, rendering, and an automated comparison of the rendered numbers against the original report. No separate personal review of those portfolio changes is documented here.
+
+**Rubric revision:** ChatGPT/Codex was used to add explanatory code comments and prepare the updated HTML, with checks that executable R expressions, aggregate outputs and plots agree with the preceding portfolio version. The analytical definitions and findings were preserved.
