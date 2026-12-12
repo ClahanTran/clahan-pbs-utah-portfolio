@@ -1,0 +1,41 @@
+# Project data
+data/
+raw_data/
+tables/
+donor_prediction_capstone_project/
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.feather
+*.sqlite
+*.db
+*.zip
+
+# Saved datasets and models
+*.rds
+*.RData
+*.rda
+
+# Caches and temporary files
+.quarto/
+_freeze/
+*_cache/
+*_files/
+.Rproj.user/
+.Rhistory
+*.log
+*.tmp
+*.backup*
+
+# Local settings and credentials
+.env
+.env.*
+.Renviron
+.Rprofile
+.venv/
+
+# Operating system files
+.DS_Store
+Thumbs.db
