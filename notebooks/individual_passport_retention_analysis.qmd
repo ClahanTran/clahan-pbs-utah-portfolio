@@ -1,0 +1,428 @@
+---
+title: "Passport Engagement and Donor Retention"
+subtitle: "Individual exploratory analysis of synthetic PBS Utah data (portfolio copy)"
+author: "Clahan Tran"
+format:
+  html:
+    code-fold: false
+    code-tools: true
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Overview and scope
+
+::: {.callout-note title="Read this first"}
+- **Synthetic data.** Every table used here is a synthetic PBS Utah release prepared for a university capstone course. The numbers describe that release, not PBS Utah's real donors.
+- **Question examined here: retention.** This notebook asks whether a donor who made a payment in fiscal year *t* also made a payment in fiscal year *t* + 1 (`retained_next_year`), and whether that differs by recorded Passport engagement.
+- **A different question is examined in the companion modeling notebook.** [`passport_giving_1200_model`](passport_giving_1200_model.html) asks whether constituents giving under \$1,200 reach at least \$1,200 in next-year giving. It uses a different population, a different target, and different data preparation, so its results are not comparable to the retention rates below.
+- **Portfolio copy.** This copy of my original notebook has the same analysis, populations, and findings. The changes are light copy-editing, a data folder set through an environment variable, and removal of printed raw-record previews. Interpretation was tightened only where it needed to match the displayed tables.
+:::
+
+## Introduction and problem framing
+
+PBS Utah needs to understand which donor behaviors may be useful signals of next-year retention. This exploratory analysis examines whether a donor's recorded Passport viewing engagement in a fiscal year is associated with making another payment in the following fiscal year. The analytic target is `retained_next_year`, defined as whether a donor who made a payment in fiscal year *t* also made at least one payment in fiscal year *t* + 1.
+
+This notebook focuses on descriptive exploratory data analysis rather than causal inference or a final prediction model. It was written to help the project group decide whether Passport engagement features should be evaluated in a later model.
+
+## Guiding questions
+
+1. How did next-year donor retention change from FY2021 through FY2025?
+2. Do donors with a recorded Passport engagement row have different next-year retention rates than donors without a Passport record?
+3. Among donor-years with recorded Passport engagement, how did the volume of titles viewed vary across fiscal years?
+4. What data-quality and missing-data decisions are necessary before Passport engagement can be considered as a modeling feature?
+
+## Description of data
+
+The analysis uses two synthetic PBS Utah tables. `unite_payments.csv` contains individual payment records from FY2021 through FY2026. It provides the donor ID, payment date, and payment amount used to construct one donor-year payment record and the next-year retention outcome.
+
+`passport_viewing.csv` contains constituent-level Passport viewing summaries by fiscal year and genre. It provides the number of titles viewed and the average share of titles watched. I aggregate these rows to one donor-year engagement record before joining them to the payment-based donor-year table using donor ID and fiscal year.
+
+A third table, `constituents_w_memberships.csv`, is loaded so that retention could later be tied to donor attributes, but it is not used in the retention analysis below.
+
+The final analytic population includes donors with at least one payment in a fiscal year from FY2021 through FY2025. FY2026 is excluded from the retention outcome because the data do not contain the FY2027 payments needed to observe next-year retention.
+
+## Setup
+
+The data are not included in this repository. Set the `PBS_UTAH_DATA_DIR` environment variable to the folder that contains the CSV files (see the README for details).
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(janitor)
+
+# Folder that holds the synthetic PBS Utah CSV files (not distributed with this repository).
+data_dir <- Sys.getenv("PBS_UTAH_DATA_DIR")
+
+if (!nzchar(data_dir) || !dir.exists(data_dir)) {
+  stop(
+    "Set the PBS_UTAH_DATA_DIR environment variable to the folder that contains ",
+    "the PBS Utah CSV files. See README.md for details.",
+    call. = FALSE
+  )
+}
+```
+
+## Load data
+
+Passport viewing activity and giving history are in separate files and need to be joined on constituent ID. The constituent file is loaded as well so that retention could eventually be tied to donor attributes.
+
+```{r}
+#| label: load-data
+
+passport_viewing <- read_csv(
+  file.path(data_dir, "passport_viewing.csv"),
+  show_col_types = FALSE
+)
+
+unite_payments <- read_csv(
+  file.path(data_dir, "unite_payments.csv"),
+  show_col_types = FALSE
+)
+
+constituents <- read_csv(
+  file.path(data_dir, "constituents_w_memberships.csv"),
+  show_col_types = FALSE
+) |>
+  clean_names()
+```
+
+`constituents_w_memberships.csv` has human-readable column names with spaces (for example, `Constituent ID`). `clean_names()` converts these to `snake_case` (for example, `constituent_id`) for easier downstream code.
+
+## Table structure check
+
+Only table sizes, column names, and column types are shown. Individual records are deliberately not printed.
+
+```{r}
+#| label: table-structure
+
+describe_table <- function(data, name) {
+  tibble(table = name, column = names(data), type = map_chr(data, \(x) class(x)[1]))
+}
+
+tibble(
+  table = c("passport_viewing", "unite_payments", "constituents"),
+  rows = c(nrow(passport_viewing), nrow(unite_payments), nrow(constituents)),
+  columns = c(ncol(passport_viewing), ncol(unite_payments), ncol(constituents))
+)
+
+bind_rows(
+  describe_table(passport_viewing, "passport_viewing"),
+  describe_table(unite_payments, "unite_payments"),
+  describe_table(constituents, "constituents")
+) |>
+  knitr::kable()
+```
+
+## Missingness check
+
+```{r}
+#| label: missingness
+
+passport_viewing |>
+  summarise(across(everything(), ~ mean(is.na(.)))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "pct_missing")
+
+unite_payments |>
+  summarise(across(everything(), ~ mean(is.na(.)))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "pct_missing")
+```
+
+The missingness check identifies incomplete fields before the donor-year analysis file is created. Passport viewing data require special treatment: an absent Passport row can mean no linked Passport account, no consent to share viewing information, or no viewing activity. I therefore retain missing Passport engagement as a separate "No Passport record" category rather than converting it to zero engagement.
+
+## Fiscal year coverage
+
+PBS Utah's fiscal year runs July 1 to June 30, so a `credit_date` in July 2020 through June 2021 falls in FY2021. `unite_payments` derives `fiscal_year` from `credit_date` this way; `passport_viewing` already has a `fiscal_year` column.
+
+```{r}
+#| label: fy-coverage
+
+unite_payments <- unite_payments |>
+  mutate(
+    fiscal_year = if_else(
+      lubridate::month(credit_date) >= 7,
+      lubridate::year(credit_date) + 1,
+      lubridate::year(credit_date)
+    )
+  )
+
+unite_payments |>
+  count(fiscal_year) |>
+  arrange(fiscal_year)
+
+passport_viewing |>
+  count(fiscal_year) |>
+  arrange(fiscal_year)
+```
+
+Both tables cover FY2021–FY2026, so there is full overlap to join on.
+
+## Build the donor-year payment table
+
+The table has one row per `donor_id` and `fiscal_year`, aggregating all payments in that fiscal year. `gift_type`, membership fields, `Sustainer PBS Utah`, `Major Donor Class PBS Utah`, and `Age` are intentionally excluded from the retention-related tables to avoid leakage.
+
+```{r}
+#| label: donor-year-payments
+
+donor_year_payments <- unite_payments |>
+  group_by(donor_id, fiscal_year) |>
+  summarise(
+    total_payment_amount = sum(payment_amount, na.rm = TRUE),
+    payment_count = n(),
+    .groups = "drop"
+  )
+
+nrow(donor_year_payments)
+donor_year_payments |> count(fiscal_year) |> arrange(fiscal_year)
+```
+
+## Define `retained_next_year`
+
+A donor-year is retained (1) if the same `donor_id` also has a payment record in `fiscal_year + 1`, and not retained (0) otherwise. The final fiscal year is then dropped because its next-year outcome does not exist in the data.
+
+```{r}
+#| label: retention-outcome
+
+donor_year_keys <- donor_year_payments |>
+  select(donor_id, fiscal_year)
+
+max_fy <- max(donor_year_payments$fiscal_year)
+
+donor_year_payments <- donor_year_payments |>
+  mutate(
+    retained_next_year = if_else(
+      paste(donor_id, fiscal_year + 1) %in% paste(donor_year_keys$donor_id, donor_year_keys$fiscal_year),
+      1L, 0L
+    )
+  ) |>
+  filter(fiscal_year != max_fy)
+
+nrow(donor_year_payments)
+donor_year_payments |>
+  count(fiscal_year, retained_next_year) |>
+  arrange(fiscal_year, retained_next_year)
+```
+
+## Build the donor-year Passport table
+
+The table has one row per `constituent_id` and `fiscal_year`, summarizing viewing activity. The engagement measure `mean_percent_watched` is weighted by `titles_viewed`, so genres with more viewed titles count more toward the average.
+
+```{r}
+#| label: passport-donor-year
+
+passport_donor_year <- passport_viewing |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    total_titles_viewed = sum(titles_viewed, na.rm = TRUE),
+    genres_viewed = n_distinct(genre),
+    weighted_mean_percent_watched = weighted.mean(mean_percent_watched, w = titles_viewed),
+    .groups = "drop"
+  ) |>
+  rename(donor_id = constituent_id)
+
+nrow(passport_donor_year)
+passport_donor_year |>
+  summarise(n_distinct_pairs = n_distinct(paste(donor_id, fiscal_year)), n_rows = n())
+```
+
+## Join Passport activity onto the donor-year table
+
+The left join keeps every donor-year from the payment population (all donors who made at least one payment in fiscal year *t*), regardless of whether they have a Passport record. `passport_recorded` flags whether a match was found. The viewing measures are left as `NA` when there is no match rather than being filled with 0, because "no Passport record" is not the same as "watched nothing."
+
+```{r}
+#| label: join-passport
+
+n_before_join <- nrow(donor_year_payments)
+
+donor_year <- donor_year_payments |>
+  left_join(passport_donor_year, by = c("donor_id", "fiscal_year")) |>
+  mutate(passport_recorded = if_else(!is.na(total_titles_viewed), 1L, 0L))
+
+n_after_join <- nrow(donor_year)
+
+tibble(n_before_join, n_after_join)
+```
+
+## Join diagnostics
+
+```{r}
+#| label: join-diagnostics
+
+# Duplicate-key check: each table should have at most one row per key
+donor_year_payments |>
+  count(donor_id, fiscal_year) |>
+  filter(n > 1) |>
+  nrow()
+
+passport_donor_year |>
+  count(donor_id, fiscal_year) |>
+  filter(n > 1) |>
+  nrow()
+
+# Fiscal-year coverage of the final donor-year table
+donor_year |>
+  count(fiscal_year) |>
+  arrange(fiscal_year)
+
+# Share of donor-year records with a recorded Passport row
+donor_year |>
+  summarise(share_passport_recorded = mean(passport_recorded))
+
+donor_year |>
+  count(fiscal_year, passport_recorded) |>
+  group_by(fiscal_year) |>
+  mutate(share = n / sum(n)) |>
+  ungroup()
+```
+
+The two duplicate-key counts are both 0, so the join did not multiply rows (160,588 donor-years before and after the join), and about half of donor-years have a recorded Passport row.
+
+## Descriptive results
+
+### Summary table by fiscal year and Passport status
+
+```{r}
+#| label: summary-table
+
+summary_table <- donor_year |>
+  group_by(fiscal_year, passport_recorded) |>
+  summarise(
+    donor_year_records = n(),
+    retained_donors = sum(retained_next_year),
+    retention_rate = mean(retained_next_year),
+    median_total_payment_amount = median(total_payment_amount, na.rm = TRUE),
+    mean_total_payment_amount = mean(total_payment_amount, na.rm = TRUE),
+    median_total_titles_viewed = if (passport_recorded[1] == 1) {
+      median(total_titles_viewed, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    median_genres_viewed = if (passport_recorded[1] == 1) {
+      median(genres_viewed, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    median_weighted_mean_percent_watched = if (passport_recorded[1] == 1) {
+      median(weighted_mean_percent_watched, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  ) |>
+  arrange(fiscal_year, passport_recorded)
+
+summary_table_display <- summary_table |>
+  mutate(
+    passport_recorded = factor(
+      passport_recorded,
+      levels = c(1, 0),
+      labels = c("Passport engagement recorded", "No Passport record")
+    )
+  ) |>
+  transmute(
+    `Fiscal Year` = fiscal_year,
+    `Passport Status` = passport_recorded,
+    `Donor-Year Records` = scales::comma(donor_year_records),
+    `Retained Donors` = scales::comma(retained_donors),
+    `Retention Rate` = scales::percent(retention_rate, accuracy = 0.1),
+    `Median Total Payment` = scales::dollar(median_total_payment_amount),
+    `Mean Total Payment` = scales::dollar(mean_total_payment_amount),
+    `Median Titles Viewed` = if_else(
+      is.na(median_total_titles_viewed), "—", as.character(median_total_titles_viewed)
+    ),
+    `Median Genres Viewed` = if_else(
+      is.na(median_genres_viewed), "—", as.character(median_genres_viewed)
+    ),
+    `Median % Watched` = if_else(
+      is.na(median_weighted_mean_percent_watched), "—",
+      scales::percent(median_weighted_mean_percent_watched, accuracy = 0.1)
+    )
+  )
+
+knitr::kable(summary_table_display, align = "c")
+```
+
+Note: a "No Passport record" donor-year means no Passport viewing activity was logged for that donor in that fiscal year. It does not necessarily mean the donor watched zero content (for example, they may not have activated Passport, or viewing could be untracked). The `Median Titles Viewed`, `Median Genres Viewed`, and `Median % Watched` columns are defined only for donor-years with a recorded Passport row and are shown as "—" otherwise.
+
+### Retention rate by Passport engagement status
+
+```{r}
+#| label: fig-retention-by-passport
+#| fig-cap: "Next-year retention rate by fiscal year and Passport engagement status"
+
+retention_by_passport <- donor_year |>
+  group_by(fiscal_year, passport_recorded) |>
+  summarise(retention_rate = mean(retained_next_year), .groups = "drop") |>
+  mutate(
+    passport_status = factor(
+      passport_recorded,
+      levels = c(1, 0),
+      labels = c("Passport engagement recorded", "No Passport record")
+    )
+  )
+
+ggplot(retention_by_passport, aes(x = fiscal_year, y = retention_rate, color = passport_status)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_x_continuous(breaks = unique(retention_by_passport$fiscal_year)) +
+  labs(
+    x = "Fiscal year",
+    y = "Next-year retention rate",
+    color = NULL,
+    title = "Next-year retention rate by Passport engagement status"
+  )
+```
+
+### Passport viewing volume by fiscal year
+
+Raw `total_titles_viewed` is right-skewed (median 27, mean about 34, maximum 177 titles in a fiscal year), which would compress most of the boxplot and make it hard to read. A `log1p()` transform is applied to the plotted values. Only donor-years with a recorded Passport row are included, and missing Passport records are not treated as zero engagement.
+
+```{r}
+#| label: fig-titles-viewed-boxplot
+#| fig-cap: "Total Passport titles viewed by fiscal year (Passport-recorded donor-years only, log1p scale)"
+
+passport_only <- donor_year |>
+  filter(passport_recorded == 1) |>
+  mutate(log1p_titles_viewed = log1p(total_titles_viewed))
+
+ggplot(passport_only, aes(x = factor(fiscal_year), y = log1p_titles_viewed)) +
+  geom_boxplot() +
+  labs(
+    x = "Fiscal year",
+    y = "log1p(total titles viewed)",
+    title = "Total Passport titles viewed by fiscal year",
+    subtitle = "Passport-recorded donor-years only"
+  )
+```
+
+## Findings and project implications
+
+Next-year retention rose over the period studied, from about 74% (no Passport record) and 75% (Passport recorded) in FY2021 to about 79% for both groups in FY2025. Donor-years with a recorded Passport engagement row and donor-years with no Passport record had very similar retention rates. The gap was at most about 1 percentage point in any year and did not consistently favor one group. Among donors with a recorded Passport row, viewing volume was stable across fiscal years, with a typical donor-year viewing about 27 titles.
+
+These results are descriptive and associational, not causal. They do not establish that Passport engagement causes donor retention. Missing Passport records were retained as a distinct state rather than treated as zero engagement because a missing record can mean no linked account, no consent to track viewing, or no viewing activity.
+
+For later modeling, retain missing Passport data as its own state and validate with a time-based or donor/household-based split to prevent leakage.
+
+## Limitations of this exploratory analysis
+
+- **Retention definition.** A donor is "retained" if any payment row appears under the same `donor_id` in the next fiscal year. The code does not filter on payment status or amount, and it does not exclude organizations or placeholder IDs. The companion modeling notebook's row accounting shows that `unite_payments.csv` contains such rows (for example, rows that are not paid or not positive, and rows under the `SYN-ORPHAN` placeholder ID), so these retention rates are descriptive and approximate. I did not re-estimate them with a stricter definition.
+- **Not a prediction model.** No model is fit here, and no retention rate is a forecast.
+- **Association only.** Donors with Passport records may differ from other donors in ways that are not measured here.
+- **Synthetic data.** The numbers describe the synthetic release, not real PBS Utah donors.
+- **Different question from the modeling notebook.** Retention (any payment next year) is a different outcome from reaching \$1,200 in next-year giving. Do not compare the two sets of results.
+
+## AI-use disclosure
+
+**Original disclosure (retained from the original notebook):**
+
+> I used Posit Assistant as a coding assistant to help structure and troubleshoot this analysis. I ran every code cell myself, checked fiscal-year logic and table joins against the supplied data dictionary, and reviewed the conclusions against the displayed tables and plots before including them.
+
+**Portfolio copy:** Posit Assistant was also used to prepare this portfolio copy: copy-editing, replacing local file paths with an environment variable, replacing raw-record previews with structure-only summaries, rendering, and an automated comparison of the rendered numbers against the original report. No separate personal review of those portfolio changes is documented here.

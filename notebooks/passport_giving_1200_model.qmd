@@ -1,0 +1,1831 @@
+---
+title: 'Passport Engagement and Next-Year Giving of at Least \$1,200'
+subtitle: "Dataset construction, FY2024 validation, and a one-time final-test evaluation of two fixed logistic-regression models (individual analysis of synthetic data; portfolio copy)"
+author: "Clahan Tran"
+format:
+  html:
+    code-fold: false
+    code-tools: true
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    embed-resources: true
+    df-print: kable
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Overview and scope
+
+::: {.callout-note title="Read this first"}
+- **Synthetic data.** Every table used here is a synthetic PBS Utah release prepared for a university capstone course. The numbers describe that release, not PBS Utah's real donors.
+- **Question examined here: reaching \$1,200.** This notebook asks whether adding Passport viewing features improves predictions of which eligible constituents reach at least \$1,200 in next-year giving.
+- **A different question is examined in the exploratory notebook.** [`individual_passport_retention_analysis`](individual_passport_retention_analysis.html) asks whether a donor who paid in one fiscal year paid again the next year (retention). That is a different outcome and a different population, so the two sets of results are not comparable.
+- **Portfolio copy.** This copy of my original notebook keeps the same analysis code, populations, targets, model specifications, metrics, and findings. The changes are copy-editing, a data folder set through an environment variable, structure-only summaries in place of printed record previews, and added scope notes.
+:::
+
+**Report map.** Dataset construction and validation come first (population, existence by year, giving, predictors, panel, validation checks). Next come the chronological partitions, the two model specifications, and the FY2024 validation comparison with a bootstrap. The written final-evaluation plan, the single FY2025 final-test evaluation, and the business conclusion follow. Limitations, a short summary, open issues, and the AI-use disclosure close the report.
+
+## Introduction and business question
+
+PBS Utah wants to know which constituents who currently give modest amounts
+are likely to become major donors. The business question for this notebook is:
+
+> **Does Passport engagement improve predictions of which eligible constituents
+> will reach at least \$1,200 in annual giving next fiscal year?**
+
+The unit of analysis is one individual constituent in one feature fiscal year
+(*t*). A constituent is **eligible** in year *t* if
+
+1. they are an individual (not an organization and not the `SYN-ORPHAN`
+   sentinel),
+2. their existence by the end of year *t* can be established from recorded
+   activity (see "Establishing existence by year" below), and
+3. their fiscal-year giving in *t* is **below** \$1,200 (zero giving counts).
+
+The target, `major_donor_next_fy`, is 1 if the constituent's fiscal-year giving
+in *t* + 1 is **at least** \$1,200 (exactly \$1,200 counts), and 0 otherwise.
+Someone who gave exactly \$1,200 in year *t* is therefore *not* eligible in year
+*t*; they have already reached the threshold.
+
+This notebook first **prepares and validates the dataset**, then fits an initial
+comparison of two logistic-regression models: a small giving-history benchmark
+versus the same benchmark plus the Passport feature block. Models are fit on
+FY2021-FY2023 and compared on FY2024. The FY2025 rows were reserved as a final
+test; after a written evaluation plan, both fixed models are refit on
+FY2021-FY2024 and evaluated once on FY2025. This is an individual analysis. At
+the time it was written, the group had not agreed on a shared benchmark
+specification, so the benchmark below is provisional and nothing here should be
+read as group-approved.
+
+### Historical scope note
+
+This notebook records the individual analysis as it stood at the time. Its
+modeling population includes constituents with **zero giving** in year *t*,
+provided their existence by year *t* can be established from recorded activity
+(see "Establishing existence by year"). After sponsor feedback, the group later
+refined its modeling population to a current-donor population. That later work is
+a separate analysis with a different population, and it is not part of this
+portfolio. Performance numbers from the two populations are not comparable, and
+nothing here describes the group's later models. Statements below that the group
+has not agreed on a shared benchmark or specification describe the situation at
+the time of this individual analysis.
+
+### Giving definition
+
+Per the project's data dictionary, a constituent's fiscal-year giving is the sum
+of their **positive** payments plus their **positive** soft credits, after exact
+duplicate rows are removed. This notebook uses that definition for eligibility
+and for the target. The two components are kept as separate columns
+(`direct_amount`, `soft_amount`) and their sum is stored as `total_giving`.
+Soft credits recognize a constituent for a gift whose hard credit went to an
+organization; `total_giving` is constituent giving recognition and **is not cash
+revenue**. This is the individual notebook's own calculation, built from the data
+dictionary. It should **not** be read as a sponsor-approved recognized-cash
+definition, and it was not validated as one.
+
+### Time and leakage rules
+
+- Fiscal years run July to June; a date from July 2024 through June 2025 is
+  FY2025.
+- Feature years are FY2021 to FY2025. Outcomes come from FY2022 to FY2026.
+  FY2026 is complete in this release but is never a feature year because it
+  would need FY2027 outcomes.
+- Every predictor uses only information dated on or before the end of the
+  feature fiscal year.
+- Constituent-table fields that describe each person as of the extract date
+  (age, sustainer flag, annual giving group, major-donor class, and the other
+  lifetime/previous-year fields) are not used. The constituents table is used
+  only to identify individuals and spouse links.
+- Next-year amounts exist only in an audit object and are removed from the
+  modeling dataset.
+
+## Setup
+
+One setup block is used for data preparation. Modeling packages (for example
+`tidymodels`) are loaded later, in the modeling setup section, after the dataset
+is built. The data are not included in this repository: set the
+`PBS_UTAH_DATA_DIR` environment variable to the folder that contains the CSV
+files (see the README).
+
+```{r}
+#| label: setup
+
+library(tidyverse)  # data wrangling
+library(janitor)    # clean_names() for the human-readable constituent headers
+library(scales)     # percent() for display
+
+# Folder that holds the synthetic PBS Utah CSV files (not distributed with this repository).
+data_dir <- Sys.getenv("PBS_UTAH_DATA_DIR")
+
+if (!nzchar(data_dir) || !dir.exists(data_dir)) {
+  stop(
+    "Set the PBS_UTAH_DATA_DIR environment variable to the folder that contains ",
+    "the PBS Utah CSV files. See README.md for details.",
+    call. = FALSE
+  )
+}
+
+# Target threshold: next-year giving >= this value is a positive outcome;
+# current-year giving must be strictly below it to be eligible.
+major_threshold <- 1200
+
+# Feature years; outcomes are observed one year later (FY2022-FY2026).
+feature_years <- 2021:2025
+outcome_years <- feature_years + 1L
+
+# Fiscal years run July-June: July-December belong to the following fiscal year.
+fiscal_year_from_date <- function(date) {
+  as.integer(if_else(month(date) >= 7, year(date) + 1L, year(date)))
+}
+fy_end_date <- function(fy) as.Date(paste0(fy, "-06-30"))
+```
+
+## Load source tables
+
+`passport_viewing.csv` is the Passport file in the data folder (the course
+project README lists it under another name, `passport_engagement_by_genre.csv`;
+the columns match the dictionary's description). The legacy file is read only for
+`gift_date` and the constituent IDs, and is used solely as evidence that a
+constituent existed before FY2021, never for amounts.
+
+```{r}
+#| label: load-data
+
+read_table_clean <- function(file, ...) {
+  read_csv(file.path(data_dir, file), show_col_types = FALSE, ...) |>
+    clean_names()
+}
+
+constituents     <- read_table_clean("constituents_w_memberships.csv")
+unite_payments   <- read_table_clean("unite_payments.csv")
+soft_credits     <- read_table_clean("soft_credits.csv")
+campaign_members <- read_table_clean("campaign_members.csv")
+passport_viewing <- read_table_clean("passport_viewing.csv")
+legacy_payments  <- read_table_clean(
+  "team_approach_legacy_payments.csv",
+  col_select = c(gift_date, starts_with("constituent_id_"))
+)
+```
+
+`cultivation.csv` is intentionally not used in this dataset. It is small and
+sparse (4,000 donor-year assignments in FY2022-FY2025), and assignment to
+cultivation may reflect staff targeting; it can be revisited if the group's
+benchmark includes it.
+
+## Population: individual constituents
+
+Organizations and the `SYN-ORPHAN` sentinel are removed here, and every other
+table is restricted to this set. Spouse links are used only to build a
+`split_group_id` so later train/test splits can keep spouses together (the
+project README warns against splitting randomly by row).
+
+```{r}
+#| label: individuals
+
+individuals <- constituents |>
+  filter(
+    !str_detect(constituent_type, "Organization"),
+    !str_detect(primary_constituent_type, "Organization"),
+    constituent_id != "SYN-ORPHAN"
+  ) |>
+  select(constituent_id, spouse_constituent_id)
+
+excluded_constituents <- constituents |>
+  anti_join(individuals, by = "constituent_id") |>
+  select(constituent_id, constituent_type)
+
+# Counts by type only; individual IDs are not displayed.
+excluded_constituents |>
+  count(constituent_type, name = "records")
+
+c(
+  constituents_total = nrow(constituents),
+  individuals = nrow(individuals),
+  constituent_id_unique = n_distinct(constituents$constituent_id) == nrow(constituents)
+)
+```
+
+```{r}
+#| label: spouse-groups
+
+# Links are symmetrized so a pair shares one group id even if only one spouse
+# lists the other.
+spouse_pairs <- individuals |>
+  filter(!is.na(spouse_constituent_id)) |>
+  transmute(constituent_id, partner_id = spouse_constituent_id)
+
+spouse_both_ways <- bind_rows(
+  spouse_pairs,
+  select(spouse_pairs, constituent_id = partner_id, partner_id = constituent_id)
+) |>
+  distinct()
+
+spouse_groups <- spouse_both_ways |>
+  group_by(constituent_id) |>
+  summarise(
+    n_partners = n_distinct(partner_id),
+    partner_min_id = min(partner_id),
+    .groups = "drop"
+  )
+
+individuals <- individuals |>
+  left_join(spouse_groups, by = "constituent_id") |>
+  mutate(split_group_id = pmin(constituent_id, partner_min_id, na.rm = TRUE))
+
+# Actual spouse-link diagnostics (computed here, not assumed).
+tibble(
+  individuals_with_spouse_id = nrow(spouse_pairs),
+  spouse_id_not_in_individuals = sum(!spouse_pairs$partner_id %in% individuals$constituent_id),
+  reciprocal_links = nrow(inner_join(
+    spouse_pairs,
+    select(spouse_pairs, constituent_id = partner_id, partner_id = constituent_id),
+    by = c("constituent_id", "partner_id")
+  )),
+  individuals_with_multiple_partners = sum(individuals$n_partners > 1, na.rm = TRUE),
+  distinct_split_groups = n_distinct(individuals$split_group_id)
+)
+```
+
+## Establishing existence by year
+
+The constituents table is an extract-date file with no creation date, so it
+cannot show who existed in earlier years. Existence in a feature year is
+therefore **inferred from recorded activity dated on or before that year's end**:
+the earliest fiscal year in which the constituent appears in any of
+
+- `unite_payments.csv` (any payment row),
+- `soft_credits.csv` (any soft-credit row),
+- `campaign_members.csv` (any solicitation; `campaign_start_date` is a
+  fiscal-year marker, not a contact date),
+- `passport_viewing.csv` (any viewing row), or
+- `team_approach_legacy_payments.csv` (any legacy gift before FY2021; IDs only).
+
+A constituent is eligible to appear in year *t* only if this earliest fiscal
+year is no later than *t*. Limitations: (a) a person who existed earlier but had
+no recorded activity until later is not counted in earlier years, which is
+deliberately conservative and avoids backdating the current extract; (b) the
+zero-giving eligible population is therefore limited to constituents already
+known to PBS Utah through some recorded activity, and (c) being solicited is
+itself evidence of existence, so the population partly reflects who PBS Utah
+chose to contact. Constituents with no recorded activity in any source are never
+eligible.
+
+```{r}
+#| label: existence-evidence
+
+first_fy <- function(data, id_col, fy_expr, out_name) {
+  data |>
+    semi_join(individuals, by = setNames("constituent_id", id_col)) |>
+    group_by(constituent_id = .data[[id_col]]) |>
+    summarise("{out_name}" := min({{ fy_expr }}, na.rm = TRUE), .groups = "drop")
+}
+
+first_fy_payments <- first_fy(
+  unite_payments, "donor_id", fiscal_year_from_date(credit_date), "payments_first_fy"
+)
+first_fy_soft <- first_fy(
+  soft_credits, "soft_credit_constituent_id", fiscal_year_from_date(credit_date), "soft_first_fy"
+)
+first_fy_campaign <- first_fy(
+  campaign_members, "constituent_id", fiscal_year_from_date(campaign_start_date), "campaign_first_fy"
+)
+first_fy_passport <- first_fy(
+  passport_viewing, "constituent_id", as.integer(fiscal_year), "passport_first_fy"
+)
+
+first_fy_legacy <- legacy_payments |>
+  filter(!is.na(gift_date)) |>
+  mutate(evidence_fy = fiscal_year_from_date(gift_date)) |>
+  select(evidence_fy, starts_with("constituent_id_")) |>
+  pivot_longer(-evidence_fy, values_to = "constituent_id", values_drop_na = TRUE) |>
+  semi_join(individuals, by = "constituent_id") |>
+  group_by(constituent_id) |>
+  summarise(legacy_first_fy = min(evidence_fy), .groups = "drop")
+
+existence <- individuals |>
+  select(constituent_id) |>
+  left_join(first_fy_payments, by = "constituent_id") |>
+  left_join(first_fy_soft, by = "constituent_id") |>
+  left_join(first_fy_campaign, by = "constituent_id") |>
+  left_join(first_fy_passport, by = "constituent_id") |>
+  left_join(first_fy_legacy, by = "constituent_id") |>
+  mutate(
+    first_activity_fy = pmin(
+      payments_first_fy, soft_first_fy, campaign_first_fy,
+      passport_first_fy, legacy_first_fy,
+      na.rm = TRUE
+    )
+  )
+
+# How many individuals have evidence from each source, and how many from none.
+existence |>
+  summarise(
+    individuals = n(),
+    with_payments = sum(!is.na(payments_first_fy)),
+    with_soft_credits = sum(!is.na(soft_first_fy)),
+    with_campaign = sum(!is.na(campaign_first_fy)),
+    with_passport = sum(!is.na(passport_first_fy)),
+    with_legacy = sum(!is.na(legacy_first_fy)),
+    no_evidence_anywhere = sum(is.na(first_activity_fy))
+  )
+
+# Individuals whose existence is established by the end of each feature year.
+map_dfr(feature_years, \(fy) {
+  tibble(
+    fiscal_year = fy,
+    established_by_fy_end = sum(existence$first_activity_fy <= fy, na.rm = TRUE),
+    share_of_individuals = percent(established_by_fy_end / nrow(existence), accuracy = 0.1)
+  )
+})
+```
+
+## Giving by constituent and fiscal year
+
+Direct payments are restricted to paid, positive-amount rows for individuals.
+Soft credits are restricted to positive amounts for individuals. Exact duplicate
+rows are removed from both before aggregation. The row-accounting table shows
+every exclusion.
+
+```{r}
+#| label: giving-tables
+
+payments_dedup   <- distinct(unite_payments)
+payments_paid_pos <- filter(payments_dedup, pledge_gift_status == "Paid", payment_amount > 0)
+
+payments_no_orphan <- filter(payments_paid_pos, donor_id != "SYN-ORPHAN")
+
+direct_payments <- payments_no_orphan |>
+  semi_join(individuals, by = c("donor_id" = "constituent_id")) |>
+  transmute(
+    constituent_id = donor_id,
+    credit_date,
+    fiscal_year = fiscal_year_from_date(credit_date),
+    payment_amount
+  )
+
+soft_dedup <- distinct(soft_credits)
+soft_pos   <- filter(soft_dedup, credit_amount > 0)
+
+soft_no_orphan <- filter(soft_pos, soft_credit_constituent_id != "SYN-ORPHAN")
+
+soft_individuals <- soft_no_orphan |>
+  semi_join(individuals, by = c("soft_credit_constituent_id" = "constituent_id")) |>
+  transmute(
+    constituent_id = soft_credit_constituent_id,
+    fiscal_year = fiscal_year_from_date(credit_date),
+    credit_amount
+  )
+
+tibble(
+  step = c(
+    "Raw rows",
+    "After removing exact duplicate rows",
+    "After keeping positive (and, for payments, Paid) rows",
+    "After removing SYN-ORPHAN",
+    "After removing organization records (individuals only)"
+  ),
+  unite_payments = c(
+    nrow(unite_payments), nrow(payments_dedup), nrow(payments_paid_pos),
+    nrow(payments_no_orphan), nrow(direct_payments)
+  ),
+  soft_credits = c(
+    nrow(soft_credits), nrow(soft_dedup), nrow(soft_pos),
+    nrow(soft_no_orphan), nrow(soft_individuals)
+  )
+)
+```
+
+```{r}
+#| label: giving-year
+
+direct_year <- direct_payments |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    direct_amount = sum(payment_amount),
+    direct_payment_count = n(),
+    .groups = "drop"
+  )
+
+soft_year <- soft_individuals |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    soft_amount = sum(credit_amount),
+    soft_credit_count = n(),
+    .groups = "drop"
+  )
+
+# One row per constituent-year with any positive giving. A missing row means
+# no positive giving was recorded that year (used only after existence and
+# outcome-year completeness are verified). Amounts are rounded to cents so
+# comparisons against the threshold are exact.
+giving_year <- full_join(direct_year, soft_year, by = c("constituent_id", "fiscal_year")) |>
+  mutate(
+    direct_amount = round(coalesce(direct_amount, 0), 2),
+    soft_amount = round(coalesce(soft_amount, 0), 2),
+    direct_payment_count = coalesce(direct_payment_count, 0L),
+    soft_credit_count = coalesce(soft_credit_count, 0L),
+    total_giving = round(direct_amount + soft_amount, 2)
+  )
+```
+
+## Outcome-year completeness
+
+The next-year outcome treats "no recorded giving" as zero, which is only valid
+if the outcome year is fully recorded. This table shows, for each fiscal year,
+the months with payment rows, the date range, and rows in June (the last month).
+The same low-June pattern appears in every year, so it is a feature of the data
+and not a truncated final year. Soft credits are sparse, so their monthly
+coverage is shown separately.
+
+```{r}
+#| label: outcome-completeness
+
+payment_coverage <- unite_payments |>
+  mutate(
+    fiscal_year = fiscal_year_from_date(credit_date),
+    month_start = floor_date(credit_date, "month")
+  ) |>
+  group_by(fiscal_year) |>
+  summarise(
+    payment_rows = n(),
+    months_present = n_distinct(month_start),
+    first_date = min(credit_date),
+    last_date = max(credit_date),
+    june_rows = sum(month(credit_date) == 6),
+    .groups = "drop"
+  )
+
+payment_coverage
+
+soft_coverage <- soft_credits |>
+  mutate(
+    fiscal_year = fiscal_year_from_date(credit_date),
+    month_start = floor_date(credit_date, "month")
+  ) |>
+  group_by(fiscal_year) |>
+  summarise(
+    soft_credit_rows = n(),
+    months_present = n_distinct(month_start),
+    first_date = min(credit_date),
+    last_date = max(credit_date),
+    .groups = "drop"
+  ) |>
+  filter(fiscal_year >= 2021)
+
+soft_coverage
+```
+
+## Candidate predictors
+
+Each block below uses only information through the end of the feature year.
+
+```{r}
+#| label: feature-tables
+
+# Most recent direct payment date within each constituent-year.
+last_direct_by_fy <- direct_payments |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(last_direct_payment_date = max(credit_date), .groups = "drop")
+
+# Prior-year giving (FY t-1). Unite payments begin in FY2021, so prior-year
+# giving for FY2021 rows is unobserved and is set to NA, not 0.
+prior_giving <- giving_year |>
+  transmute(
+    constituent_id,
+    fiscal_year = fiscal_year + 1L,
+    prior_direct_amount = direct_amount,
+    prior_soft_amount = soft_amount,
+    prior_total_giving = total_giving
+  )
+
+# Next-year giving (FY t+1): outcome source only. Kept out of the modeling data.
+next_giving <- giving_year |>
+  transmute(
+    constituent_id,
+    fiscal_year = fiscal_year - 1L,
+    next_direct_amount = direct_amount,
+    next_soft_amount = soft_amount,
+    next_total_giving = total_giving
+  )
+
+# Solicitations: each row is one solicitation; responded is TRUE when a payment
+# was made on the same code in the same fiscal year.
+solicitations_year <- campaign_members |>
+  semi_join(individuals, by = "constituent_id") |>
+  mutate(fiscal_year = fiscal_year_from_date(campaign_start_date)) |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(solicitations = n(), responses = sum(responded), .groups = "drop")
+
+# Passport engagement in the feature year only. Rows exist only for
+# constituent-years with viewing; a constituent-year with no row is "no Passport
+# record" and keeps NA measures, never 0.
+passport_year <- passport_viewing |>
+  mutate(fiscal_year = as.integer(fiscal_year)) |>
+  semi_join(individuals, by = "constituent_id") |>
+  filter(fiscal_year %in% feature_years) |>
+  group_by(constituent_id, fiscal_year) |>
+  summarise(
+    total_titles_viewed = sum(titles_viewed),
+    genres_viewed = n_distinct(genre),
+    weighted_mean_percent_watched = sum(titles_viewed * mean_percent_watched) / sum(titles_viewed),
+    .groups = "drop"
+  )
+```
+
+## Assemble the panel
+
+The grid has one row per constituent per feature year in which existence is
+established. Giving, solicitation, and Passport tables are joined onto it. A
+missing giving or solicitation row becomes 0 because existence is established
+and those tables are complete for FY2021-FY2026. A missing Passport row does
+**not** become 0.
+
+```{r}
+#| label: assemble-panel
+
+panel_grid <- existence |>
+  filter(!is.na(first_activity_fy)) |>
+  select(constituent_id, first_activity_fy) |>
+  cross_join(tibble(fiscal_year = feature_years)) |>
+  filter(first_activity_fy <= fiscal_year)
+
+panel_full <- panel_grid |>
+  left_join(giving_year, by = c("constituent_id", "fiscal_year")) |>
+  left_join(solicitations_year, by = c("constituent_id", "fiscal_year")) |>
+  left_join(last_direct_by_fy, by = c("constituent_id", "fiscal_year")) |>
+  mutate(
+    across(c(direct_amount, soft_amount, total_giving), \(x) coalesce(x, 0)),
+    across(
+      c(direct_payment_count, soft_credit_count, solicitations, responses),
+      \(x) coalesce(x, 0L)
+    )
+  ) |>
+  group_by(constituent_id) |>
+  arrange(fiscal_year, .by_group = TRUE) |>
+  # Carry the latest direct payment date forward through later feature years.
+  fill(last_direct_payment_date, .direction = "down") |>
+  mutate(
+    cumulative_direct_amount = cumsum(direct_amount),
+    cumulative_soft_amount = cumsum(soft_amount),
+    active_giving_years = cumsum(total_giving > 0),
+    peak_annual_giving_to_date = cummax(total_giving),
+    cumulative_solicitations = cumsum(solicitations),
+    cumulative_responses = cumsum(responses)
+  ) |>
+  ungroup() |>
+  mutate(
+    # NA when no direct payment has been observed from FY2021 through year t.
+    years_since_last_direct_payment =
+      as.numeric(fy_end_date(fiscal_year) - last_direct_payment_date) / 365.25,
+    years_since_first_activity = fiscal_year - first_activity_fy
+  ) |>
+  left_join(prior_giving, by = c("constituent_id", "fiscal_year")) |>
+  mutate(
+    across(
+      starts_with("prior_"),
+      \(x) if_else(fiscal_year == min(feature_years), NA_real_, coalesce(x, 0))
+    )
+  ) |>
+  left_join(next_giving, by = c("constituent_id", "fiscal_year")) |>
+  mutate(across(starts_with("next_"), \(x) coalesce(x, 0))) |>
+  left_join(passport_year, by = c("constituent_id", "fiscal_year")) |>
+  mutate(passport_recorded = as.integer(!is.na(total_titles_viewed))) |>
+  left_join(select(individuals, constituent_id, split_group_id), by = "constituent_id")
+```
+
+## Modeling dataset
+
+Eligibility is `total_giving < 1200` in the feature year. The target is
+`next_total_giving >= 1200`. The `next_*` columns are dropped, so no
+next-year information is in the modeling data.
+
+```{r}
+#| label: modeling-data
+
+giving_history_features <- c(
+  "direct_amount", "direct_payment_count", "soft_amount", "soft_credit_count",
+  "total_giving",
+  "prior_direct_amount", "prior_soft_amount", "prior_total_giving",
+  "cumulative_direct_amount", "cumulative_soft_amount",
+  "active_giving_years", "peak_annual_giving_to_date",
+  "years_since_last_direct_payment", "years_since_first_activity"
+)
+solicitation_features <- c("cumulative_solicitations", "cumulative_responses")
+passport_features <- c(
+  "passport_recorded", "total_titles_viewed",
+  "genres_viewed", "weighted_mean_percent_watched"
+)
+candidate_predictors <- c(giving_history_features, solicitation_features, passport_features)
+
+modeling_data <- panel_full |>
+  filter(total_giving < major_threshold) |>
+  mutate(major_donor_next_fy = as.integer(next_total_giving >= major_threshold)) |>
+  select(
+    constituent_id, split_group_id, fiscal_year, first_activity_fy,
+    all_of(candidate_predictors), major_donor_next_fy
+  )
+
+# Structure only (names and types); record values are not displayed.
+tibble(rows = nrow(modeling_data), columns = ncol(modeling_data))
+
+tibble(
+  column = names(modeling_data),
+  type = map_chr(modeling_data, \(x) class(x)[1])
+)
+```
+
+## Validation checks
+
+### Keys, eligibility, and target
+
+```{r}
+#| label: validation-keys-target
+
+duplicate_keys <- modeling_data |>
+  count(constituent_id, fiscal_year) |>
+  filter(n > 1) |>
+  nrow()
+
+duplicate_keys
+
+summarise_target <- function(df) {
+  df |>
+    summarise(
+      eligible_rows = n(),
+      distinct_constituents = n_distinct(constituent_id),
+      zero_giving_rows = sum(total_giving == 0),
+      positive_giving_below_threshold = sum(total_giving > 0),
+      positive_target = sum(major_donor_next_fy),
+      positive_rate = round(mean(major_donor_next_fy), 6)
+    )
+}
+
+target_summary <- bind_rows(
+  modeling_data |>
+    group_by(fiscal_year = as.character(fiscal_year)) |>
+    summarise_target(),
+  modeling_data |>
+    summarise_target() |>
+    mutate(fiscal_year = "All years")
+)
+
+target_summary
+
+# Threshold boundary: exactly $1,200 is ineligible now and positive next year.
+tibble(
+  rows_with_current_giving_exactly_threshold_excluded =
+    sum(panel_full$total_giving == major_threshold),
+  rows_with_next_giving_exactly_threshold_labeled_positive =
+    sum(
+      modeling_data$major_donor_next_fy == 1 &
+        panel_full$next_total_giving[panel_full$total_giving < major_threshold] == major_threshold
+    ),
+  max_current_giving_in_modeling_data = max(modeling_data$total_giving)
+)
+```
+
+### Composition of positive outcomes
+
+Because positives are rare, this shows where they come from: how many start at
+zero giving, land exactly on the threshold, or depend on soft credits to reach
+it. The positive rate by current giving status is also shown.
+
+```{r}
+#| label: positive-composition
+
+panel_full |>
+  filter(total_giving < major_threshold, next_total_giving >= major_threshold) |>
+  summarise(
+    positives = n(),
+    from_zero_current_giving = sum(total_giving == 0),
+    next_exactly_threshold = sum(next_total_giving == major_threshold),
+    next_has_soft_credit = sum(next_soft_amount > 0),
+    next_direct_alone_reaches_threshold = sum(next_direct_amount >= major_threshold),
+    next_soft_alone_reaches_threshold = sum(next_soft_amount >= major_threshold)
+  )
+
+modeling_data |>
+  group_by(zero_current_giving = total_giving == 0) |>
+  summarise(
+    rows = n(),
+    positives = sum(major_donor_next_fy),
+    positive_rate = round(mean(major_donor_next_fy), 6),
+    .groups = "drop"
+  )
+
+modeling_data |>
+  filter(major_donor_next_fy == 1) |>
+  summarise(
+    positive_rows = n(),
+    distinct_constituents = n_distinct(constituent_id),
+    distinct_split_groups = n_distinct(split_group_id)
+  )
+```
+
+### Definition sensitivity (direct payments only)
+
+Soft credits are included in the documented definition used above. This table
+shows how eligibility and positive outcomes would change if only direct
+payments were used. It is a transparency check only, not an alternative target.
+
+```{r}
+#| label: definition-sensitivity
+
+panel_full |>
+  group_by(fiscal_year) |>
+  summarise(
+    eligible_documented = sum(total_giving < major_threshold),
+    positives_documented = sum(total_giving < major_threshold & next_total_giving >= major_threshold),
+    eligible_direct_only = sum(direct_amount < major_threshold),
+    positives_direct_only = sum(direct_amount < major_threshold & next_direct_amount >= major_threshold),
+    .groups = "drop"
+  ) |>
+  mutate(
+    eligible_difference = eligible_direct_only - eligible_documented,
+    positives_difference = positives_direct_only - positives_documented
+  )
+```
+
+### Passport coverage
+
+```{r}
+#| label: validation-passport
+
+# Integrity of the Passport source table (computed here, not assumed).
+tibble(
+  passport_rows = nrow(passport_viewing),
+  zero_title_rows = sum(passport_viewing$titles_viewed == 0),
+  missing_titles = sum(is.na(passport_viewing$titles_viewed)),
+  missing_percent_watched = sum(is.na(passport_viewing$mean_percent_watched)),
+  duplicate_constituent_year_genre_keys = passport_viewing |>
+    count(constituent_id, fiscal_year, genre) |>
+    filter(n > 1) |>
+    nrow(),
+  ids_not_in_constituents = sum(!passport_viewing$constituent_id %in% constituents$constituent_id),
+  ids_not_in_individuals = sum(!passport_viewing$constituent_id %in% individuals$constituent_id)
+)
+
+# Coverage among eligible rows.
+modeling_data |>
+  group_by(fiscal_year) |>
+  summarise(
+    eligible_rows = n(),
+    passport_recorded_rows = sum(passport_recorded),
+    passport_coverage = percent(mean(passport_recorded), accuracy = 0.1),
+    .groups = "drop"
+  )
+
+# Recorded Passport rows never have zero titles in this release, so an absent
+# row is the only representation of zero activity and cannot be separated
+# from "no linked account" or "no consent".
+modeling_data |>
+  filter(passport_recorded == 1) |>
+  summarise(min_titles = min(total_titles_viewed), min_genres = min(genres_viewed))
+```
+
+### Predictor missingness
+
+Missing values are left as `NA` here. Imputation decisions belong in the
+modeling recipe after the train/test split.
+
+```{r}
+#| label: validation-missingness
+
+predictor_missingness <- tibble(predictor = candidate_predictors) |>
+  mutate(
+    n_missing = map_int(predictor, \(p) sum(is.na(modeling_data[[p]]))),
+    pct_missing = round(n_missing / nrow(modeling_data), 4),
+    block = case_when(
+      predictor %in% passport_features ~ "passport",
+      predictor %in% solicitation_features ~ "solicitation",
+      TRUE ~ "giving history"
+    )
+  )
+
+predictor_missingness
+
+# Missingness by year for predictors that have any.
+modeling_data |>
+  group_by(fiscal_year) |>
+  summarise(across(
+    all_of(filter(predictor_missingness, n_missing > 0)$predictor),
+    \(x) round(mean(is.na(x)), 4)
+  ), .groups = "drop")
+```
+
+### Pass/fail checks
+
+```{r}
+#| label: validation-summary
+
+snapshot_fields <- c(
+  "age", "sustainer_pbs_utah", "annual_giving_group", "major_donor_class_pbs_utah",
+  "previous_fy_uof_u_cash", "lifetime_uof_u_fundraising",
+  "prospect_committed_giving_amount_uof_u"
+)
+
+# Each constituent's grid rows should be consecutive feature years.
+grid_contiguous <- panel_full |>
+  group_by(constituent_id) |>
+  summarise(span_ok = n() == max(fiscal_year) - min(fiscal_year) + 1L) |>
+  pull(span_ok) |>
+  all()
+
+validation_checks <- tribble(
+  ~check, ~passed,
+  "One row per constituent and feature year", duplicate_keys == 0,
+  "Feature years limited to FY2021-FY2025 (no FY2026 rows)",
+    all(modeling_data$fiscal_year %in% feature_years),
+  "Every eligible row has current-year giving below the threshold",
+    all(modeling_data$total_giving < major_threshold),
+  "No eligible row has giving exactly at the threshold",
+    !any(modeling_data$total_giving == major_threshold),
+  "Existence established by the end of every feature year",
+    all(modeling_data$first_activity_fy <= modeling_data$fiscal_year),
+  "Target is 0/1 with no missing values",
+    all(modeling_data$major_donor_next_fy %in% c(0L, 1L)),
+  "All outcome years FY2022-FY2026 have payments in all 12 months",
+    all(filter(payment_coverage, fiscal_year %in% outcome_years)$months_present == 12),
+  "No organizations or SYN-ORPHAN in the modeling data",
+    !any(modeling_data$constituent_id %in% c(excluded_constituents$constituent_id, "SYN-ORPHAN")),
+  "No extract-date snapshot fields in the modeling data",
+    length(intersect(names(modeling_data), snapshot_fields)) == 0,
+  "No next-year columns in the modeling data",
+    !any(str_detect(names(modeling_data), "^next_")),
+  "Panel rows are consecutive feature years per constituent", grid_contiguous
+)
+
+validation_checks
+
+# Stop the render if any check fails.
+stopifnot(all(validation_checks$passed))
+```
+
+## Chronological partitions and evaluation scope
+
+Rows are partitioned by **feature fiscal year**, never randomly:
+
+| Partition | Feature fiscal years | Outcome years | Use |
+|---|---|---|---|
+| Training | FY2021-FY2023 | FY2022-FY2024 | Fit models and estimate all preprocessing |
+| Validation | FY2024 | FY2025 | Compare models |
+| Final test (reserved) | FY2025 | FY2026 | Reserved; scored only in the final evaluation section, after the evaluation plan |
+
+This mimics use in practice. At the end of FY2024, PBS Utah would score that
+year's eligible constituents with a model trained on outcomes already
+observed (FY2022-FY2024 giving), then see what happens in FY2025. No training
+outcome is later than the validation rows' feature year.
+
+**Evaluation scope.** The same constituents can appear in several years, so a
+constituent in the validation partition may also be in the training partition.
+This is allowed because the goal is to predict *future* outcomes among
+*constituents already known to PBS Utah*. Results should not be read as
+performance on brand-new constituents or households. Constituent and spouse-group
+IDs are never used as predictors, and donor-year rows are never split randomly
+(which would place a donor's other years on both sides).
+
+```{r}
+#| label: modeling-setup
+
+# Attached after data preparation so the preparation code above is unchanged.
+library(tidymodels)
+
+model_data <- modeling_data |>
+  mutate(
+    partition = case_when(
+      fiscal_year <= 2023 ~ "Training",
+      fiscal_year == 2024 ~ "Validation",
+      fiscal_year == 2025 ~ "Final test (reserved)"
+    ),
+    # Positive event: next-fiscal-year giving >= $1,200 (exactly $1,200 counts).
+    # "yes" is the first level, which yardstick treats as the event.
+    outcome = factor(if_else(major_donor_next_fy == 1, "yes", "no"), levels = c("yes", "no"))
+  )
+
+train_data <- filter(model_data, partition == "Training")
+valid_data <- filter(model_data, partition == "Validation")
+# The reserved test rows are not scored or inspected beyond counts until the
+# final evaluation section.
+test_data_reserved <- filter(model_data, partition == "Final test (reserved)")
+```
+
+```{r}
+#| label: partition-summary
+
+partition_levels <- c("Training", "Validation", "Final test (reserved)")
+
+partition_summary <- model_data |>
+  group_by(partition) |>
+  summarise(
+    feature_years = paste(range(fiscal_year), collapse = "-"),
+    rows = n(),
+    positive_events = sum(major_donor_next_fy),
+    positive_rate = round(mean(major_donor_next_fy), 6),
+    distinct_constituents = n_distinct(constituent_id),
+    distinct_spouse_groups = n_distinct(split_group_id),
+    .groups = "drop"
+  ) |>
+  arrange(match(partition, partition_levels))
+
+partition_summary
+
+# Verify the expected positive counts from the dataset checks.
+stopifnot(identical(
+  partition_summary$positive_events,
+  c(158L, 49L, 88L)
+))
+
+# How much the partitions share constituents (counts only).
+tibble(
+  validation_constituents = n_distinct(valid_data$constituent_id),
+  also_in_training = n_distinct(intersect(valid_data$constituent_id, train_data$constituent_id)),
+  validation_positive_rows = sum(valid_data$outcome == "yes"),
+  validation_positive_rows_also_in_training = sum(
+    valid_data$outcome == "yes" & valid_data$constituent_id %in% train_data$constituent_id
+  )
+)
+```
+
+## Provisional benchmark and Passport model
+
+**Benchmark (provisional).** The group has not documented a shared benchmark, so
+this small, interpretable logistic regression is a placeholder to be replaced or
+confirmed. With only 158 training positives, the model uses four giving-history
+predictors, which keeps the parameter count low and avoids redundant totals:
+
+| Predictor | Transformation | Reason |
+|---|---|---|
+| `total_giving` | `log1p`, standardized | Current-year giving (direct plus soft credits). Skewed and zero-heavy, so a log scale. |
+| `peak_annual_giving_to_date` | `log1p`, standardized | Highest annual giving from FY2021 through year *t*. Captures earlier major-level giving that current-year giving can hide. |
+| `active_giving_years` | standardized | Number of years with positive giving through *t*; a persistence measure. |
+| `cumulative_soft_amount` | any soft credit through *t* (0/1) | Most positives involve a soft credit, so this is a transparent exposure indicator. |
+
+Left out on purpose: `direct_amount` and `soft_amount` (components of
+`total_giving`), `cumulative_direct_amount` (largely redundant with the peak and
+active years), `prior_*` amounts (missing for every FY2021 row), recency (missing
+for most rows), solicitation counts (not giving history), and
+`years_since_first_activity` (driven by legacy evidence). `fiscal_year` and all
+IDs are not predictors.
+
+**Passport model.** The same four predictors plus the prepared Passport block:
+`passport_recorded` (0/1), `log1p(total_titles_viewed)`, `genres_viewed`, and
+`weighted_mean_percent_watched`. The three Passport measures are `NA` when there
+is no Passport record. They are imputed with the **training-set median among
+recorded rows**, and `passport_recorded` stays in the model, so "no record" is
+still a distinct state and is not treated as zero engagement.
+
+All preprocessing (medians for imputation, means and standard deviations for
+standardizing) is estimated from the training rows only by the recipe and then
+applied unchanged to validation rows. No SMOTE, downsampling, or class
+weighting is used.
+
+```{r}
+#| label: model-specs
+
+benchmark_predictors <- c(
+  "total_giving", "peak_annual_giving_to_date",
+  "active_giving_years", "cumulative_soft_amount"
+)
+
+make_recipe <- function(data, with_passport = FALSE) {
+  predictors <- c(benchmark_predictors, if (with_passport) passport_features)
+
+  rec <- recipe(reformulate(predictors, response = "outcome"), data = data) |>
+    step_mutate(
+      log_total_giving = log1p(total_giving),
+      log_peak_giving = log1p(peak_annual_giving_to_date),
+      any_soft_credit = as.numeric(cumulative_soft_amount > 0)
+    ) |>
+    step_rm(total_giving, peak_annual_giving_to_date, cumulative_soft_amount)
+
+  if (with_passport) {
+    rec <- rec |>
+      step_mutate(log_titles_viewed = log1p(total_titles_viewed)) |>
+      step_rm(total_titles_viewed) |>
+      # Medians come from training rows with a Passport record.
+      step_impute_median(log_titles_viewed, genres_viewed, weighted_mean_percent_watched)
+  }
+
+  rec |>
+    # Indicators stay on their 0/1 scale.
+    step_normalize(all_numeric_predictors(), -any_of(c("any_soft_credit", "passport_recorded")))
+}
+
+logit_spec <- logistic_reg() |>
+  set_engine("glm") |>
+  set_mode("classification")
+
+benchmark_wf <- workflow() |>
+  add_recipe(make_recipe(train_data)) |>
+  add_model(logit_spec)
+
+passport_wf <- workflow() |>
+  add_recipe(make_recipe(train_data, with_passport = TRUE)) |>
+  add_model(logit_spec)
+```
+
+## Fit on training data and check stability
+
+Both models are fit on FY2021-FY2023 only. Warnings raised during fitting are
+captured and shown, because they can signal non-convergence or (quasi-)separation.
+
+```{r}
+#| label: fit-models
+
+fit_collect_warnings <- function(wf, data) {
+  warns <- character()
+  fitted_wf <- withCallingHandlers(
+    fit(wf, data),
+    warning = function(w) {
+      warns <<- c(warns, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+  list(fit = fitted_wf, warnings = unique(warns))
+}
+
+benchmark_result <- fit_collect_warnings(benchmark_wf, train_data)
+passport_result <- fit_collect_warnings(passport_wf, train_data)
+
+list(
+  benchmark_warnings = benchmark_result$warnings,
+  passport_warnings = passport_result$warnings
+)
+```
+
+```{r}
+#| label: stability-checks
+
+glm_diagnostics <- function(result, model_name, data) {
+  engine <- extract_fit_engine(result$fit)
+  coefs <- summary(engine)$coefficients[-1, , drop = FALSE]
+  # Event probabilities from parsnip. (The glm engine itself models the second
+  # factor level, "no", so fitted(engine) would be the non-event probability.)
+  p_event <- predict(result$fit, data, type = "prob")$.pred_yes
+  tibble(
+    model = model_name,
+    converged = engine$converged,
+    boundary = engine$boundary,
+    iterations = engine$iter,
+    warnings = length(result$warnings),
+    min_event_probability = min(p_event),
+    max_event_probability = max(p_event),
+    max_abs_coefficient = max(abs(coefs[, "Estimate"])),
+    max_standard_error = max(coefs[, "Std. Error"])
+  )
+}
+
+bind_rows(
+  glm_diagnostics(benchmark_result, "Benchmark (provisional)", train_data),
+  glm_diagnostics(passport_result, "Benchmark + Passport", train_data)
+)
+
+# Odds ratios for the positive event ("yes"), per 1 SD for standardized
+# predictors and per unit for 0/1 indicators. The glm engine models the second
+# factor level ("no"), so its coefficients are negated to refer to "yes".
+coefficient_table <- function(result, model_name) {
+  engine <- extract_fit_engine(result$fit)
+  tidy(engine) |>
+    filter(term != "(Intercept)") |>
+    transmute(
+      model = model_name,
+      term,
+      odds_ratio = exp(-estimate),
+      or_low = exp(-estimate - 1.96 * std.error),
+      or_high = exp(-estimate + 1.96 * std.error),
+      std_error = std.error,
+      p_value = p.value
+    )
+}
+
+bind_rows(
+  coefficient_table(benchmark_result, "Benchmark (provisional)"),
+  coefficient_table(passport_result, "Benchmark + Passport")
+) |>
+  mutate(across(where(is.numeric), \(x) signif(x, 3)))
+
+# Largest pairwise correlation among baked training predictors (collinearity).
+baked_predictors <- function(result) {
+  bake(extract_recipe(result$fit), new_data = train_data) |>
+    select(-outcome)
+}
+
+tibble(
+  model = c("Benchmark (provisional)", "Benchmark + Passport"),
+  max_abs_pairwise_correlation = map_dbl(
+    list(benchmark_result, passport_result),
+    \(r) {
+      cm <- abs(cor(baked_predictors(r)))
+      diag(cm) <- 0
+      max(cm)
+    }
+  )
+)
+```
+
+## Compare models on FY2024 validation data
+
+The **positive event** is: the constituent's next-fiscal-year giving (positive
+direct payments plus positive soft credits) is at least \$1,200. Both models and
+the baseline are scored on exactly the same FY2024 validation rows. Metrics are
+fixed in advance: PR AUC (primary, since positives are rare), ROC AUC, and Brier
+score, plus top-*K* capture. Accuracy is not reported because predicting "no"
+for everyone is almost always correct when the event is this rare.
+
+The baseline is a constant probability equal to the **training** prevalence.
+
+```{r}
+#| label: score-validation
+
+train_prevalence <- mean(train_data$outcome == "yes")
+validation_prevalence <- mean(valid_data$outcome == "yes")
+
+valid_scored <- valid_data |>
+  select(constituent_id, split_group_id, fiscal_year, outcome) |>
+  mutate(
+    p_baseline = train_prevalence,
+    p_benchmark = predict(benchmark_result$fit, valid_data, type = "prob")$.pred_yes,
+    p_passport = predict(passport_result$fit, valid_data, type = "prob")$.pred_yes
+  )
+
+tibble(
+  training_prevalence = train_prevalence,
+  validation_event_prevalence = validation_prevalence,
+  validation_rows = nrow(valid_scored),
+  validation_positive_events = sum(valid_scored$outcome == "yes")
+)
+```
+
+```{r}
+#| label: validation-metrics
+
+# One fixed metric set for every model. The event is the first level ("yes").
+prob_metrics <- metric_set(pr_auc, roc_auc, brier_class)
+
+score_columns <- c(
+  "Training-prevalence baseline" = "p_baseline",
+  "Benchmark (provisional)" = "p_benchmark",
+  "Benchmark + Passport" = "p_passport"
+)
+
+overall_metrics <- imap_dfr(score_columns, \(col, name) {
+  prob_metrics(valid_scored, truth = outcome, all_of(col)) |>
+    mutate(model = name)
+}) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  mutate(model = factor(model, levels = names(score_columns))) |>
+  arrange(model) |>
+  mutate(
+    # A constant score has a single threshold, so the software's PR AUC for it
+    # is an artifact. A no-skill ranker's PR AUC equals the event prevalence.
+    pr_auc = if_else(model == "Training-prevalence baseline", validation_prevalence, pr_auc),
+    brier_skill_vs_baseline = 1 - brier_class / brier_class[model == "Training-prevalence baseline"]
+  )
+
+overall_metrics
+```
+
+```{r}
+#| label: top-k-metrics
+
+# Rank constituents by predicted probability and take the top K. Many rows share
+# identical predictor values and therefore identical scores, so rows tied at the
+# cutoff are equally ranked. Rather than let an arbitrary tie-break decide who
+# is "in" the top K, the expected number of positives assumes the remaining slots
+# are filled at random from the tied rows.
+top_k_metrics <- function(scored, score_col, k) {
+  score <- scored[[score_col]]
+  is_event <- scored$outcome == "yes"
+  cutoff <- sort(score, decreasing = TRUE)[k]
+  above <- score > cutoff
+  tied <- score == cutoff
+  slots_from_ties <- k - sum(above)
+  captured <- sum(is_event & above) + slots_from_ties * mean(is_event[tied])
+  n_pos <- sum(is_event)
+  tibble(
+    k = k,
+    tied_rows_at_cutoff = sum(tied),
+    slots_filled_from_ties = slots_from_ties,
+    positives_captured = captured,
+    precision = captured / k,
+    recall = captured / n_pos,
+    lift = (captured / k) / (n_pos / length(score))
+  )
+}
+
+top_k_table <- crossing(
+  model = names(score_columns)[-1],
+  k = c(100, 500)
+) |>
+  mutate(result = map2(model, k, \(m, kk) top_k_metrics(valid_scored, score_columns[[m]], kk))) |>
+  select(-k) |>
+  unnest(result)
+
+# Random ranking is the baseline: expected precision equals prevalence, lift is 1.
+random_top_k <- tibble(
+  model = "Random ranking (expected)",
+  k = c(100, 500)
+) |>
+  mutate(
+    positives_captured = k * validation_prevalence,
+    precision = validation_prevalence,
+    recall = positives_captured / sum(valid_scored$outcome == "yes"),
+    lift = 1
+  )
+
+bind_rows(top_k_table, random_top_k) |>
+  mutate(
+    positives_captured = round(positives_captured, 2),
+    across(c(precision, recall, lift), \(x) signif(x, 3))
+  )
+```
+
+```{r}
+#| label: pr-curve-validation
+
+pr_curves <- imap_dfr(score_columns[-1], \(col, name) {
+  pr_curve(valid_scored, truth = outcome, all_of(col)) |> mutate(model = name)
+}) |>
+  # Drop the software's first point (recall 0, precision 1), which is not data.
+  filter(recall > 0)
+
+ggplot(pr_curves, aes(recall, precision, color = model)) +
+  geom_line() +
+  geom_hline(yintercept = validation_prevalence, linetype = "dashed") +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1)) +
+  labs(
+    title = "Precision-recall on FY2024 validation rows",
+    subtitle = "Dashed line: validation event prevalence",
+    x = "Recall", y = "Precision", color = NULL
+  )
+```
+
+## Uncertainty from the small number of positives
+
+The validation partition has few positive events, so differences between the two
+models can easily be noise. A paired bootstrap resamples spouse groups in the
+validation rows (the same resample for both models) and reports the change in
+each metric when Passport features are added.
+
+```{r}
+#| label: bootstrap-difference
+
+set.seed(4817)
+n_boot <- 200
+
+group_rows <- split(seq_len(nrow(valid_scored)), valid_scored$split_group_id)
+
+boot_differences <- map_dfr(seq_len(n_boot), \(b) {
+  idx <- unlist(group_rows[sample(length(group_rows), replace = TRUE)], use.names = FALSE)
+  resampled <- valid_scored[idx, ]
+  m_bench <- prob_metrics(resampled, truth = outcome, p_benchmark)
+  m_pass <- prob_metrics(resampled, truth = outcome, p_passport)
+  tibble(
+    metric = m_bench$.metric,
+    difference = m_pass$.estimate - m_bench$.estimate
+  )
+})
+
+boot_summary <- boot_differences |>
+  group_by(metric) |>
+  summarise(
+    bootstrap_resamples = n(),
+    median_difference = median(difference),
+    ci_low_2.5 = quantile(difference, 0.025),
+    ci_high_97.5 = quantile(difference, 0.975),
+    .groups = "drop"
+  )
+
+# Differences are Passport model minus benchmark. For Brier score, lower is better.
+boot_summary |>
+  mutate(across(where(is.numeric), \(x) signif(x, 3)))
+```
+
+## Does Passport improve validation performance?
+
+```{r}
+#| label: summary-values
+
+# Values quoted in the text below, pulled from the tables above.
+metric_value <- function(model, metric) overall_metrics[[metric]][overall_metrics$model == model]
+boot_row <- function(metric) boot_summary[boot_summary$metric == metric, ]
+top_k_value <- function(model, kk, col) top_k_table[[col]][top_k_table$model == model & top_k_table$k == kk]
+
+# Plain decimal formatting so small values do not print in scientific notation.
+plain <- function(x, digits = 3) format(signif(x, digits), scientific = FALSE, trim = TRUE)
+
+bench <- "Benchmark (provisional)"
+pass <- "Benchmark + Passport"
+```
+
+On the same `r comma(nrow(valid_scored))` FY2024 validation rows, with
+`r sum(valid_scored$outcome == "yes")` positive events (prevalence
+`r percent(validation_prevalence, accuracy = 0.001)`), both models rank
+constituents far better than chance but are **nearly indistinguishable from each
+other**.
+
+- **PR AUC** (primary metric): benchmark `r plain(metric_value(bench, "pr_auc"), 3)`,
+  Passport model `r plain(metric_value(pass, "pr_auc"), 3)`, against a no-skill
+  value equal to the prevalence, `r plain(validation_prevalence, 2)`. The paired
+  bootstrap interval for the change is
+  `r plain(boot_row("pr_auc")$ci_low_2.5, 2)` to `r plain(boot_row("pr_auc")$ci_high_97.5, 2)`.
+- **ROC AUC**: `r plain(metric_value(bench, "roc_auc"), 3)` versus
+  `r plain(metric_value(pass, "roc_auc"), 3)`; bootstrap interval for the change
+  `r plain(boot_row("roc_auc")$ci_low_2.5, 2)` to `r plain(boot_row("roc_auc")$ci_high_97.5, 2)`.
+- **Brier score**: `r plain(metric_value(bench, "brier_class"), 3)` versus
+  `r plain(metric_value(pass, "brier_class"), 3)`; both are only a few percent
+  better than the constant baseline's `r plain(metric_value("Training-prevalence baseline", "brier_class"), 3)`,
+  as expected when the event is this rare.
+- **Top 100 ranked constituents**: positives captured, out of `r sum(valid_scored$outcome == "yes")`: benchmark `r round(top_k_value(bench, 100, "positives_captured"), 1)`, Passport model `r round(top_k_value(pass, 100, "positives_captured"), 1)`.
+- **Top 500 ranked constituents**: positives captured: benchmark `r round(top_k_value(bench, 500, "positives_captured"), 1)`, Passport model `r round(top_k_value(pass, 500, "positives_captured"), 1)` (lift about `r round(top_k_value(bench, 500, "lift"))` for both). Where rows are tied at a cutoff, the capture count is an expectation over the tied rows.
+
+Every bootstrap interval for the Passport-minus-benchmark difference includes
+zero, and the individual Passport odds ratios have intervals that include 1. In
+this comparison, adding the prepared Passport features did **not** produce a
+measurable improvement on the validation rows. This is not evidence that Passport
+engagement has no relationship with giving. With only
+`r sum(valid_scored$outcome == "yes")` validation positives (and 158 in training),
+the comparison can detect only large gains, and Passport is recorded for a small
+share of eligible rows.
+
+The ranking quality of both models comes almost entirely from the giving-history
+benchmark: prior peak giving, current-year giving, and any soft credit are the
+strongest terms.
+
+## Final evaluation plan
+
+This plan was written **before any final-test performance was computed**. Up to
+this point the FY2025 rows have only been counted. The FY2024 validation results
+above are preserved unchanged and are copied into `validation_results` below so
+the final-test numbers can be compared against them without re-running anything.
+
+```{r}
+#| label: validation-results-preserved
+
+validation_results <- list(
+  metrics = overall_metrics,
+  top_k = top_k_table,
+  bootstrap = boot_summary,
+  prevalence = validation_prevalence
+)
+```
+
+**Fixed choices (no changes after seeing final-test results):**
+
+- **Models.** The two existing specifications and their preprocessing are unchanged:
+  the provisional giving-history benchmark (log current giving, log peak giving to
+  date, active giving years, any soft credit) and the same benchmark plus the four
+  Passport features, with median imputation, `passport_recorded`, and
+  standardization as defined above. No tuning, no new predictors, no resampling
+  methods such as SMOTE, downsampling, or class weights.
+- **Preferred model and comparison.** Based on validation, the simpler
+  giving-history benchmark is the preferred model, because adding Passport gave no
+  measurable gain. The Passport model is the fixed comparison, not a candidate to
+  be re-selected from the final-test results. The benchmark remains **provisional**:
+  the group has not agreed on a shared specification.
+- **Population and target.** Unchanged. A constituent is eligible in year *t* if
+  fiscal-year giving (positive direct payments plus positive soft credits, exact
+  duplicates removed) is below \$1,200; the target is giving of at least \$1,200 in
+  year *t* + 1, and exactly \$1,200 counts as positive. Direct and soft amounts stay
+  separate columns, and the combined total is not cash revenue.
+- **Refit data.** Both models are refit on feature FY2021-FY2024 (the training and
+  validation rows), with imputation medians and standardization statistics
+  re-estimated from those development rows only.
+- **Test data and checks.** The reserved feature FY2025 rows, with outcomes in
+  FY2026, must contain 185,195 rows and 88 positive events; the run stops if not.
+- **Primary metric.** PR AUC is the primary comparison metric. ROC AUC, Brier score,
+  and precision, recall, lift, and positives captured in the top 100 and top 500 are
+  also reported, using the same tie-aware top-*K* calculation as in validation.
+- **Baselines.** A constant-probability baseline equal to the development-data
+  prevalence. The no-skill PR reference is the final-test prevalence.
+- **Uncertainty.** The same paired spouse-group bootstrap as in validation, with 200
+  resamples, applied to the Passport-minus-benchmark differences. These intervals
+  describe uncertainty in the evaluation of the **fixed fitted models** on the final
+  rows. They do not include variability from refitting the models.
+- **Transparency rule.** If an implementation error forces a correction, it will be
+  documented here along with any repeated evaluation. Final-test results are not used
+  to change anything above.
+
+## Final-test evaluation
+
+::: {.callout-note title="Note on re-running this portfolio copy"}
+The FY2025 rows were used for the one planned final evaluation in the original analysis. Rendering this portfolio copy re-executes the same fixed specification and reproduces those numbers. It is a reproduction of an existing evaluation, not a new untouched test, and it must not be used to select or tune anything.
+:::
+
+```{r}
+#| label: final-refit
+
+# Development rows: feature FY2021-FY2024 (the training and validation partitions).
+dev_data <- filter(model_data, fiscal_year <= 2024)
+final_test_data <- test_data_reserved
+
+# Counts only, before any scoring. Stop if the reserved rows are not as expected.
+final_counts <- tibble(
+  development_rows = nrow(dev_data),
+  development_positives = sum(dev_data$outcome == "yes"),
+  final_test_rows = nrow(final_test_data),
+  final_test_positives = sum(final_test_data$outcome == "yes")
+)
+final_counts
+
+stopifnot(
+  final_counts$final_test_rows == 185195L,
+  final_counts$final_test_positives == 88L
+)
+
+# Same workflows as before; recipes are prepared on the development rows only.
+final_benchmark_wf <- workflow() |>
+  add_recipe(make_recipe(dev_data)) |>
+  add_model(logit_spec)
+
+final_passport_wf <- workflow() |>
+  add_recipe(make_recipe(dev_data, with_passport = TRUE)) |>
+  add_model(logit_spec)
+
+final_benchmark_result <- fit_collect_warnings(final_benchmark_wf, dev_data)
+final_passport_result <- fit_collect_warnings(final_passport_wf, dev_data)
+
+list(
+  benchmark_warnings = final_benchmark_result$warnings,
+  passport_warnings = final_passport_result$warnings
+)
+
+# Stability of the refit models (on the development rows).
+bind_rows(
+  glm_diagnostics(final_benchmark_result, "Benchmark (provisional)", dev_data),
+  glm_diagnostics(final_passport_result, "Benchmark + Passport", dev_data)
+)
+```
+
+```{r}
+#| label: evaluation-functions
+
+# The same metric logic as the validation chunks, wrapped in functions so it can
+# be applied to the final rows. The consistency check below re-computes the
+# validation results with these functions to confirm they match.
+baseline_label <- "Constant-probability baseline"
+model_labels <- c(baseline_label, "Benchmark (provisional)", "Benchmark + Passport")
+score_cols <- c(
+  setNames("p_baseline", baseline_label),
+  "Benchmark (provisional)" = "p_benchmark",
+  "Benchmark + Passport" = "p_passport"
+)
+
+evaluate_scored <- function(scored, prevalence) {
+  metrics <- imap_dfr(score_cols, \(col, name) {
+    prob_metrics(scored, truth = outcome, all_of(col)) |> mutate(model = name)
+  }) |>
+    select(model, .metric, .estimate) |>
+    pivot_wider(names_from = .metric, values_from = .estimate) |>
+    mutate(model = factor(model, levels = model_labels)) |>
+    arrange(model) |>
+    mutate(
+      # No-skill PR AUC is the event prevalence (see the validation section).
+      pr_auc = if_else(model == baseline_label, prevalence, pr_auc),
+      brier_skill_vs_baseline = 1 - brier_class / brier_class[model == baseline_label]
+    )
+
+  n_pos <- sum(scored$outcome == "yes")
+  top_k <- crossing(model = model_labels[-1], k = c(100, 500)) |>
+    mutate(result = map2(model, k, \(m, kk) top_k_metrics(scored, score_cols[[m]], kk))) |>
+    select(-k) |>
+    unnest(result)
+  random_rows <- tibble(model = baseline_label, k = c(100, 500)) |>
+    mutate(
+      positives_captured = k * prevalence,
+      precision = prevalence,
+      recall = positives_captured / n_pos,
+      lift = 1
+    )
+
+  list(metrics = metrics, top_k = bind_rows(top_k, random_rows))
+}
+
+paired_bootstrap <- function(scored, n_boot, seed) {
+  set.seed(seed)
+  group_rows <- split(seq_len(nrow(scored)), scored$split_group_id)
+  map_dfr(seq_len(n_boot), \(b) {
+    idx <- unlist(group_rows[sample(length(group_rows), replace = TRUE)], use.names = FALSE)
+    resampled <- scored[idx, ]
+    m_bench <- prob_metrics(resampled, truth = outcome, p_benchmark)
+    m_pass <- prob_metrics(resampled, truth = outcome, p_passport)
+    tibble(metric = m_bench$.metric, difference = m_pass$.estimate - m_bench$.estimate)
+  })
+}
+
+summarise_bootstrap <- function(differences) {
+  differences |>
+    group_by(metric) |>
+    summarise(
+      bootstrap_resamples = n(),
+      median_difference = median(difference),
+      ci_low_2.5 = quantile(difference, 0.025),
+      ci_high_97.5 = quantile(difference, 0.975),
+      .groups = "drop"
+    )
+}
+
+# Consistency check on validation rows only (no final-test data involved).
+validation_recomputed <- evaluate_scored(valid_scored, validation_prevalence)
+
+tibble(
+  metrics_match = isTRUE(all.equal(
+    as.data.frame(validation_recomputed$metrics[-1, c("pr_auc", "roc_auc", "brier_class")]),
+    as.data.frame(validation_results$metrics[-1, c("pr_auc", "roc_auc", "brier_class")]),
+    check.attributes = FALSE
+  )),
+  top_k_match = isTRUE(all.equal(
+    validation_recomputed$top_k |>
+      filter(model != baseline_label) |> arrange(model, k) |> pull(positives_captured),
+    validation_results$top_k |> arrange(model, k) |> pull(positives_captured)
+  ))
+)
+```
+
+```{r}
+#| label: final-score-and-metrics
+
+# Development prevalence for the constant baseline; final-test prevalence is the
+# no-skill PR reference.
+development_prevalence <- mean(dev_data$outcome == "yes")
+final_prevalence <- mean(final_test_data$outcome == "yes")
+
+final_scored <- final_test_data |>
+  select(constituent_id, split_group_id, fiscal_year, outcome) |>
+  mutate(
+    p_baseline = development_prevalence,
+    p_benchmark = predict(final_benchmark_result$fit, final_test_data, type = "prob")$.pred_yes,
+    p_passport = predict(final_passport_result$fit, final_test_data, type = "prob")$.pred_yes
+  )
+
+tibble(
+  development_prevalence = development_prevalence,
+  final_test_prevalence = final_prevalence,
+  final_test_rows = nrow(final_scored),
+  final_test_positive_events = sum(final_scored$outcome == "yes")
+)
+
+final_results <- evaluate_scored(final_scored, final_prevalence)
+
+final_results$metrics
+
+final_results$top_k |>
+  mutate(
+    positives_captured = round(positives_captured, 2),
+    across(c(precision, recall, lift), \(x) signif(x, 3))
+  )
+```
+
+```{r}
+#| label: final-bootstrap
+
+n_boot_final <- 200
+final_boot_differences <- paired_bootstrap(final_scored, n_boot = n_boot_final, seed = 4817)
+final_boot_summary <- summarise_bootstrap(final_boot_differences)
+
+# Differences are Passport model minus benchmark. For Brier score, lower is better.
+final_boot_summary |>
+  mutate(across(where(is.numeric), \(x) signif(x, 3)))
+```
+
+## Validation and final-test results compared
+
+Validation results come from models trained on FY2021-FY2023 and scored on
+FY2024 rows. Final-test results come from models refit on FY2021-FY2024 and
+scored on FY2025 rows. The two splits differ in population and prevalence, so
+compare the models within each split rather than the numbers across splits.
+
+```{r}
+#| label: comparison-table
+
+compact_results <- function(res, split_label) {
+  top_k_wide <- res$top_k |>
+    select(model, k, positives_captured, precision, recall, lift) |>
+    pivot_wider(
+      names_from = k,
+      values_from = c(positives_captured, precision, recall, lift),
+      names_glue = "{.value}_top{k}"
+    )
+  res$metrics |>
+    transmute(model = as.character(model), pr_auc, roc_auc, brier_class) |>
+    left_join(top_k_wide, by = "model") |>
+    mutate(split = split_label, .before = 1)
+}
+
+comparison_table <- bind_rows(
+  compact_results(validation_recomputed, "Validation (FY2024)"),
+  compact_results(final_results, "Final test (FY2025)")
+) |>
+  transmute(
+    split, model,
+    pr_auc = signif(pr_auc, 3),
+    roc_auc = round(roc_auc, 3),
+    brier = signif(brier_class, 3),
+    captured_top100 = round(positives_captured_top100, 1),
+    captured_top500 = round(positives_captured_top500, 1),
+    precision_top500 = signif(precision_top500, 3),
+    recall_top500 = round(recall_top500, 3),
+    lift_top500 = round(lift_top500, 1)
+  )
+
+comparison_table
+```
+
+```{r}
+#| label: fig-pr-validation-final
+#| fig-cap: "Precision-recall curves for the benchmark and Passport models on validation (FY2024) and final-test (FY2025) rows. Dashed lines are each split's event prevalence."
+
+pr_curves_for <- function(scored, split_label) {
+  imap_dfr(score_cols[-1], \(col, name) {
+    pr_curve(scored, truth = outcome, all_of(col)) |> mutate(model = name)
+  }) |>
+    # Drop the software's first point (recall 0, precision 1), which is not data.
+    filter(recall > 0) |>
+    mutate(split = split_label)
+}
+
+split_levels <- c("Validation (FY2024)", "Final test (FY2025)")
+
+pr_plot_data <- bind_rows(
+  pr_curves_for(valid_scored, split_levels[1]),
+  pr_curves_for(final_scored, split_levels[2])
+) |>
+  mutate(split = factor(split, levels = split_levels))
+
+prevalence_lines <- tibble(
+  split = factor(split_levels, levels = split_levels),
+  prevalence = c(validation_prevalence, final_prevalence)
+)
+
+ggplot(pr_plot_data, aes(recall, precision, color = model)) +
+  geom_line() +
+  geom_hline(data = prevalence_lines, aes(yintercept = prevalence), linetype = "dashed") +
+  facet_wrap(~split) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(x = "Recall", y = "Precision", color = NULL)
+```
+
+## Business conclusion
+
+```{r}
+#| label: final-summary-values
+
+# Values quoted in the text below, pulled from the final-test tables above.
+fmetric <- function(model, metric) final_results$metrics[[metric]][final_results$metrics$model == model]
+ftop <- function(model, kk, col) final_results$top_k[[col]][final_results$top_k$model == model & final_results$top_k$k == kk]
+fboot <- function(metric) final_boot_summary[final_boot_summary$metric == metric, ]
+
+# Do all Passport-minus-benchmark bootstrap intervals include zero?
+all(final_boot_summary$ci_low_2.5 <= 0 & final_boot_summary$ci_high_97.5 >= 0)
+```
+
+**Did Passport add useful predictive value?** Not in a way these data can show. On
+the final-test rows (feature FY2025, FY2026 outcomes), the Passport model's PR AUC
+was `r plain(fmetric(pass, "pr_auc"), 3)` against `r plain(fmetric(bench, "pr_auc"), 3)`
+for the benchmark, ROC AUC was `r plain(fmetric(pass, "roc_auc"), 3)` against
+`r plain(fmetric(bench, "roc_auc"), 3)`, and Brier score was
+`r plain(fmetric(pass, "brier_class"), 3)` against `r plain(fmetric(bench, "brier_class"), 3)`
+(lower is better). The paired spouse-group bootstrap (`r n_boot_final` resamples)
+gave intervals for the Passport-minus-benchmark change of
+`r plain(fboot("pr_auc")$ci_low_2.5, 2)` to `r plain(fboot("pr_auc")$ci_high_97.5, 2)` for PR AUC,
+`r plain(fboot("roc_auc")$ci_low_2.5, 2)` to `r plain(fboot("roc_auc")$ci_high_97.5, 2)` for ROC AUC, and
+`r plain(fboot("brier_class")$ci_low_2.5, 2)` to `r plain(fboot("brier_class")$ci_high_97.5, 2)` for Brier score.
+All three include zero (the Brier interval only barely). These intervals reflect
+uncertainty in evaluating the two **fixed fitted models** on the final rows; they do
+not include the variability that would come from refitting the models on different
+data. The FY2024 validation comparison pointed the same way.
+
+**How many future \$1,200+ constituents did each model capture in its top 500?**
+Among `r comma(nrow(final_scored))` eligible constituents, `r sum(final_scored$outcome == "yes")`
+reached at least \$1,200 in FY2026. The benchmark's top 500 captured about
+`r round(ftop(bench, 500, "positives_captured"), 1)` of them
+(`r percent(ftop(bench, 500, "recall"), accuracy = 0.1)`), and the Passport model's top 500
+captured about `r round(ftop(pass, 500, "positives_captured"), 1)`
+(`r percent(ftop(pass, 500, "recall"), accuracy = 0.1)`). The top 500 is
+`r percent(500 / nrow(final_scored), accuracy = 0.01)` of eligible constituents; a random list of 500
+would be expected to capture about `r round(ftop(baseline_label, 500, "positives_captured"), 1)`.
+The benchmark figure is an expectation because some rows are tied at its cutoff. In the
+top 100, the benchmark captured about `r round(ftop(bench, 100, "positives_captured"), 1)` and the
+Passport model about `r round(ftop(pass, 100, "positives_captured"), 1)`.
+
+**Which model does the evidence support?** The simpler giving-history benchmark, as
+planned before the final test. The Passport model's small edge on some final-test
+measures (about `r round(ftop(pass, 500, "positives_captured") - ftop(bench, 500, "positives_captured"), 1)`
+more positives in the top 500 and a slightly higher PR AUC) is within the noise
+given only `r sum(final_scored$outcome == "yes")` positives, and it is offset by a slightly lower
+ROC AUC and fewer captures in the top 100. The Passport model was fixed in advance as
+a comparison and is not chosen because of the final-test numbers. The benchmark
+remains **provisional**: the group has not agreed on a shared specification.
+
+**What this does not show.** A predictive ranking identifies who looks likely to reach
+\$1,200. It does not establish that outreach, cultivation, or Passport engagement
+*causes* higher giving. Nothing in this analysis is an experiment.
+
+## Limitations
+
+- **Synthetic data.** All tables are synthetic. The numbers describe this release,
+  not PBS Utah's real donors, and should not be used to infer its actual data.
+- **Excluded `SYN-ORPHAN` records.** The sentinel ID had `r comma(nrow(payments_paid_pos) - nrow(payments_no_orphan))` paid payment rows and `r comma(nrow(soft_pos) - nrow(soft_no_orphan))` positive soft credits, all excluded, so any giving that belongs to those unmatched recipients is missing from eligibility, the predictors, and the target.
+- **Soft credits.** Eligibility, the target, and the benchmark all include soft
+  credits, and most positives have a next-year soft credit (see the composition
+  and sensitivity tables). The models mostly learn who is likely to receive a
+  large soft credit, not who will grow direct giving. Soft credits are recognition,
+  not cash revenue.
+- **Historical existence.** Eligibility rests on recorded activity, so the
+  population excludes people who existed but had no recorded activity yet, and
+  includes zero-giving people only if some earlier activity (including legacy
+  gifts) shows they were known.
+- **Limited giving history.** Unite payments begin in FY2021, so peak giving and
+  active years reflect at most one to three years of history in the training rows
+  and are shorter for newer constituents. Legacy-era giving is not in these
+  features.
+- **Low Passport coverage.** An absent Passport row cannot be separated into no
+  linked account, no consent, or no viewing. Only
+  `r percent(mean(final_test_data$passport_recorded), accuracy = 0.1)` of final-test
+  eligible rows have a Passport record. Median imputation plus `passport_recorded`
+  preserves the distinction but cannot recover what is missing.
+- **Rare outcomes.** There are 158 training, `r sum(valid_scored$outcome == "yes")`
+  validation, and `r sum(final_scored$outcome == "yes")` final-test positives. Metrics are
+  noisy, coefficients are uncertain, and a single constituent can change a top-*K* count.
+- **Provisional benchmark.** The group has not documented a shared benchmark. The
+  three giving-intensity predictors (log current giving, log peak giving, and
+  active years) are strongly correlated with one another (about 0.80 to 0.90), so
+  individual coefficients, including the negative odds ratio for active years,
+  should not be interpreted on their own. Neither model was tuned.
+- **Scope.** Performance applies to scoring constituents already known to PBS Utah,
+  many of whom also appear in the training years, not to brand-new constituents.
+
+## Summary
+
+> I tested, in an individual analysis, whether Passport viewing helps predict which
+> PBS Utah constituents giving under \$1,200 in a fiscal year (direct payments plus
+> soft credits) will give at least \$1,200 the next year. I used chronological splits
+> (train FY2021-FY2023, validate FY2024) and, after writing a fixed plan, evaluated
+> two models once on FY2025: a provisional four-predictor giving-history logistic
+> regression and the same model plus Passport features. The giving-history benchmark
+> ranked future \$1,200+ constituents well, capturing about
+> `r round(ftop(bench, 500, "positives_captured"), 0)` of the
+> `r sum(final_scored$outcome == "yes")` final-test positives in its top 500 of
+> `r comma(nrow(final_scored))` eligible constituents, while adding Passport changed
+> results only marginally (about `r round(ftop(pass, 500, "positives_captured"), 0)` captured;
+> PR AUC `r plain(fmetric(pass, "pr_auc"), 3)` against `r plain(fmetric(bench, "pr_auc"), 3)`),
+> with bootstrap intervals that include zero. I therefore treat Passport as not shown
+> to add predictive value here and would keep the simpler benchmark for further
+> consideration, which remains provisional because the group has not agreed on a
+> shared specification. The data are synthetic, positives are rare, the target depends
+> heavily on soft credits, Passport is recorded for few eligible rows, and historical
+> existence is inferred, so these are exploratory results, and prediction does not show
+> that outreach causes more giving.
+
+## Status and open issues
+
+The dataset `modeling_data` is partitioned chronologically. Two fixed logistic
+regressions were compared on FY2024 and then, under the written final evaluation
+plan, refit on FY2021-FY2024 and evaluated once on the reserved FY2025 rows. No
+model was tuned and no predictor or preprocessing choice was changed after seeing
+final-test results. Ordinary logistic regression converged without warnings or signs
+of separation in both fits, so no penalized model was needed. No implementation error
+required a corrected re-evaluation. The only edit after the first execution of the
+final evaluation was the display order of the plot panels. Points to settle before
+relying on these results:
+
+- **Existence evidence.** Eligibility depends on recorded activity, so the
+  zero-giving population is limited to constituents with some earlier recorded
+  activity, including legacy gifts.
+- **Left censoring.** Unite payments start in FY2021, so cumulative amounts,
+  active years, and recency only reflect FY2021 onward. FY2021 prior-year values
+  are `NA`.
+- **Passport.** No zero-title rows exist, so "no record" cannot be separated
+  from "no linked account," "no consent," or "no viewing."
+- **Splitting.** Partitions are chronological by feature year. Never split
+  donor-year rows randomly, and keep spouses together (`split_group_id`) if a
+  donor-based split is ever used.
+- **Final test.** FY2025 has now been used for the one planned evaluation. Any
+  further model or predictor changes would need a new, untouched evaluation set.
+- **Group agreement.** The benchmark is an individual, provisional choice. The group
+  has not agreed on a shared specification, and this notebook is not group-approved.
+- **Rare positive class.** The target is very rare, so the number of positive
+  rows per year is small (see the target summary). Stratification, resampling
+  design, metrics, and the number of Passport features that can be supported
+  all need to account for this.
+- **Soft-credit dependence.** Most positives have a next-year soft credit, and
+  only a few reach the threshold on direct payments alone (see the composition
+  and sensitivity tables). The target mostly reflects soft-credit recognition,
+  such as gifts routed through organizations.
+- **Threshold boundary.** A large share of positives land on exactly \$1,200,
+  so results are sensitive to whether the threshold is "at least" or "above".
+- **`SYN-ORPHAN` payments.** The dictionary says only soft credits carry this ID,
+  but `unite_payments.csv` also has paid rows under it (see the row-accounting
+  table). They are excluded as instructed; the discrepancy is unresolved.
+
+## AI-use disclosure
+
+**Original disclosure (retained from the original notebook):**
+
+> I used ChatGPT/Codex for planning, prompt development, troubleshooting guidance, and review, and Posit Assistant for R coding, execution, and report preparation. Results were checked through reproducible population counts, fiscal-year and leakage checks, model-convergence diagnostics, metric checks, and comparisons of conclusions with generated output.
+
+**Portfolio copy:** Posit Assistant was also used to prepare this portfolio copy: copy-editing, adding scope notes, replacing local file paths with an environment variable, replacing record previews with structure-only summaries, rendering, and an automated comparison of the rendered numbers against the original report. No separate personal review of those portfolio changes is documented here.
