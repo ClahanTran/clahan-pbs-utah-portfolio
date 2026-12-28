@@ -68,9 +68,6 @@ quarto render notebooks/passport_giving_1200_model.qmd --output-dir ../reports
 
 Requires R, Quarto, `tidyverse`, `janitor`, `scales`, `tidymodels`, `knitr`, `rmarkdown`; tested with R 4.5.1 and Quarto 1.11.9. Modeling renders take about 8 minutes and reproduce fixed models, not a new untouched test.
 
-## AI-use disclosure
-
-The notebooks retain their original disclosures of Posit Assistant and ChatGPT/Codex use. Posit Assistant prepared the initial portfolio copies, including data-path changes, removal of record previews, rendering and output comparisons. This rubric revision uses ChatGPT/Codex for README editing, explanatory code comments and reproduction checks. 
 
 ## What I learned and interview talking points
 
